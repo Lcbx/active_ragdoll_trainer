@@ -1,4 +1,4 @@
-"""Train a nominal standing policy with Genesis and RSL-RL PPO."""
+"""Train a standing policy with Genesis and RSL-RL PPO."""
 
 import argparse
 from copy import deepcopy
@@ -6,14 +6,27 @@ from dataclasses import asdict
 from hashlib import sha256
 from importlib.metadata import version
 import json
+from math import ceil, isfinite
 from pathlib import Path
 import random
 import subprocess
+import sys
 
-from physical_actors.tasks.standing import StandingConfig
+from physical_actors.tasks.standing import START_STAGES, StandingConfig
 
 
-def ppo_config(steps):
+CURRICULUM_BOUNDARIES = (30_000_000, 60_000_000)
+ACTOR_CONTRACT_FIELDS = ("actor", "mjcf_sha256", "frame", "physics_dt", "decimation",
+                         "joints", "obs_actor", "action")
+
+
+def ppo_config(steps, *, learning_rate=1e-3, schedule="adaptive"):
+    if schedule not in ("adaptive", "fixed"):
+        raise ValueError("PPO schedule must be adaptive or fixed")
+    if not isfinite(learning_rate) or learning_rate <= 0:
+        raise ValueError("learning rate must be positive and finite")
+    if schedule == "adaptive" and not 1e-5 <= learning_rate <= 1e-2:
+        raise ValueError("initial learning rate must be within the PPO adaptive schedule bounds [1e-5, 1e-2]")
     model = {"class_name": "MLPModel", "hidden_dims": [512, 256, 128],
              "activation": "elu", "obs_normalization": True}
     return {
@@ -22,7 +35,7 @@ def ppo_config(steps):
         "actor": {**model, "distribution_cfg": {"class_name": "GaussianDistribution", "init_std": 0.6}},
         "critic": dict(model),
         "algorithm": {
-            "class_name": "PPO", "learning_rate": 1e-3, "schedule": "adaptive",
+            "class_name": "PPO", "learning_rate": learning_rate, "schedule": schedule,
             "desired_kl": 0.01, "clip_param": 0.2, "gamma": 0.99, "lam": 0.95,
             "num_learning_epochs": 5, "num_mini_batches": 4,
             "entropy_coef": 0.005, "max_grad_norm": 1.0,
@@ -41,7 +54,54 @@ def _git_state():
         return None
 
 
-def train(output, *, env_cfg, backend, seed, iterations, steps, resume=None):
+def _validation_report(checkpoint, backend, episode_seconds, scenario):
+    suffix = ".val.json" if scenario == "recorded" else f".val-{scenario}.json"
+    report_path = checkpoint.with_suffix(suffix)
+    subprocess.run([
+        sys.executable, "-m", "physical_actors.eval.standing", "--backend", backend,
+        "--split", "val", "--episodes", "1000", "--episode-seconds", str(episode_seconds),
+        "--checkpoint", str(checkpoint), "--output", str(report_path), "--scenario", scenario,
+    ], check=True)
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+def _validate(checkpoint, backend, episode_seconds, *, perturbed=False):
+    report = _validation_report(checkpoint, backend, episode_seconds, "varied" if perturbed else "recorded")
+    if perturbed:
+        kick = _validation_report(checkpoint, backend, episode_seconds, "kick")
+        return (report["survival_fraction"] >= 0.98 and kick["recovery_fraction"] >= 0.95
+                and all(result["counts"]["simulation_fault"] == result["counts"]["invalid_action"] == 0
+                        for result in (report, kick)))
+    return (
+        report["survival_fraction"] >= 0.99 and report["episode_means"]["tilt_deg"] < 5
+        and report["episode_means"]["saturated_fraction"] < 0.01
+        and report["counts"]["simulation_fault"] == report["counts"]["invalid_action"] == 0
+    )
+
+
+def _resolve_seed(seed, varied, resume, state):
+    if varied and state is not None:
+        identity = state["identity"]
+        if "pose_bank_seed" in identity:
+            bank_seed = identity["pose_bank_seed"]
+        else:
+            try:
+                run = json.loads((Path(resume).parent / "run.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                raise ValueError("legacy P1b resume requires the original run.json to recover the pose-bank seed") from error
+            if any(run.get(key) != value for key, value in identity.items()):
+                raise ValueError("legacy P1b run.json does not match the checkpoint identity")
+            bank_seed = run.get("seed")
+        if type(bank_seed) is not int:
+            raise ValueError("checkpoint is missing a valid P1b pose-bank seed")
+        if seed is not None and seed != bank_seed:
+            raise ValueError(f"P1b resume requires the original pose-bank seed {bank_seed}")
+        return bank_seed
+    return 0 if seed is None else seed
+
+
+def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_rate=1e-3, schedule="adaptive", resume=None,
+          validate_every=None, profile=None, warm_start=None):
     import genesis as gs
     import numpy as np
     from rsl_rl.runners import OnPolicyRunner
@@ -52,15 +112,29 @@ def train(output, *, env_cfg, backend, seed, iterations, steps, resume=None):
     output = Path(output)
     if output.exists():
         raise FileExistsError(f"run directory already exists: {output}")
-    config = ppo_config(steps)
+    config = ppo_config(steps, learning_rate=learning_rate, schedule=schedule)
     batches = config["algorithm"]["num_mini_batches"]
     if iterations < 1 or steps < 1 or env_cfg.num_envs * steps % batches:
         raise ValueError(f"iterations and steps must be positive and rollout size divisible by {batches}")
+    if resume is not None and warm_start is not None:
+        raise ValueError("resume and warm start are mutually exclusive")
+    varied = env_cfg.perturbed_starts
+    resume_state = None if resume is None else torch.load(resume, weights_only=True, map_location="cpu")
+    seed = _resolve_seed(seed, varied, resume, resume_state)
+    validation_seconds = 20.0 if varied else 10.0
+    if validate_every is not None and (validate_every < 1 or env_cfg.episode_seconds != validation_seconds):
+        raise ValueError(f"validation requires a positive interval and {validation_seconds:g}-second episodes")
+    if varied and validate_every is not None and not (env_cfg.observation_noise and env_cfg.domain_randomization):
+        raise ValueError("P1b validation requires observation noise and domain randomization")
+    steps_per_update = env_cfg.num_envs * steps
+    boundaries = [ceil(count / steps_per_update) for count in CURRICULUM_BOUNDARIES] if varied else []
+    if varied and (1_000_000 <= seed < 1_001_000 or 2_000_000 <= seed < 2_001_000):
+        raise ValueError("training seed overlaps a reserved evaluation range")
     gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], seed=seed, logging_level="warning")
     try:
         if backend == "gpu" and gs.backend == gs.cpu:
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
-        env = StandingEnv(env_cfg)
+        env = StandingEnv(env_cfg, pose_bank_seed=seed)
         device = torch.device(env.device)
         use_cuda = device.type == "cuda"
         contract = json.dumps(env.contract, indent=2, sort_keys=True) + "\n"
@@ -69,6 +143,9 @@ def train(output, *, env_cfg, backend, seed, iterations, steps, resume=None):
             "ppo": config, "backend": gs.backend.name, "torch_device_type": device.type,
             "versions": {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")},
         }
+        if varied:
+            identity["start_curriculum_update_boundaries"] = boundaries
+            identity["pose_bank_seed"] = seed
 
         class StandingRunner(OnPolicyRunner):
             def save(self, path, infos=None):
@@ -86,9 +163,11 @@ def train(output, *, env_cfg, backend, seed, iterations, steps, resume=None):
                 tmp.replace(path)
                 self.logger.save_model(str(path), self.current_learning_iteration)
 
-            def resume_from(self, path):
-                state = torch.load(path, weights_only=True, map_location="cpu")
-                if state["identity"] != identity:
+            def resume_from(self, state):
+                saved_identity = state["identity"]
+                if varied and "pose_bank_seed" not in saved_identity:
+                    saved_identity = {**saved_identity, "pose_bank_seed": seed}
+                if saved_identity != identity:
                     raise ValueError("checkpoint environment, PPO config, backend or versions differ")
                 self.alg.load(state, load_cfg=None, strict=True)
                 self.current_learning_iteration = state["iter"] + 1
@@ -101,21 +180,79 @@ def train(output, *, env_cfg, backend, seed, iterations, steps, resume=None):
                     torch.cuda.set_rng_state(rng["cuda"], device)
 
         runner = StandingRunner(env, deepcopy(config), str(output), str(device))
-        if resume is not None:
-            runner.resume_from(resume)
+        if resume_state is not None:
+            runner.resume_from(resume_state)
+        if warm_start is not None:
+            warm_start = Path(warm_start)
+            state = torch.load(warm_start, weights_only=True, map_location="cpu")
+            source = (warm_start.parent / "contract.json").read_bytes()
+            if sha256(source).hexdigest() != state["identity"]["contract_sha256"]:
+                raise ValueError("warm-start checkpoint and contract.json do not match")
+            source = json.loads(source)
+            target = json.loads(contract)
+            if (any(source[field] != target[field] for field in ACTOR_CONTRACT_FIELDS)
+                    or state["identity"]["ppo"]["actor"] != config["actor"]):
+                raise ValueError("warm-start actor contract differs")
+            actor = runner.alg.actor
+            weights = dict(state["actor_state_dict"])
+            # Keep the current run's initialized exploration distribution.
+            weights.update({key: value for key, value in actor.state_dict().items()
+                            if key.startswith("distribution.")})
+            actor.load_state_dict(weights, strict=True)
         metadata = {
             **identity, "environment": asdict(env_cfg), "seed": seed,
             "requested_backend": backend, "device": str(device),
             "cuda": torch.version.cuda, "gpu": torch.cuda.get_device_name(device) if use_cuda else None,
             "code": _git_state(), "resume_from": str(Path(resume).resolve()) if resume is not None else None,
+            "warm_start_from": str(warm_start.resolve()) if warm_start is not None else None,
             "start_iteration": runner.current_learning_iteration, "iterations": iterations,
             "planned_env_steps": iterations * steps * env.num_envs,
         }
+        if validate_every is not None:
+            metadata["validation_interval"] = validate_every
+        if profile is not None:
+            metadata["profile"] = profile
         output.mkdir(parents=True, exist_ok=False)
         (output / "contract.json").write_bytes(contract.encode())
         (output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        runner.learn(num_learning_iterations=iterations)
-        return output / f"model_{runner.current_learning_iteration}.pt"
+        if validate_every is None and not varied:
+            runner.learn(num_learning_iterations=iterations)
+            return output / f"model_{runner.current_learning_iteration}.pt"
+
+        remaining = iterations
+        passed = False
+        start = runner.current_learning_iteration
+        if varied:
+            env.start_stage = sum(start >= boundary for boundary in boundaries)
+            if env.start_stage:
+                env.reset_all()
+        while remaining:
+            start = runner.current_learning_iteration
+            end = start + remaining
+            if varied and env.start_stage < len(boundaries):
+                end = min(end, boundaries[env.start_stage])
+            validation_due = validate_every is not None and (
+                not varied or env.start_stage == len(START_STAGES) - 1
+            )
+            if validation_due:
+                end = min(end, start + validate_every)
+            count = end - start
+            runner.learn(num_learning_iterations=count)
+            runner.logger.writer.close()
+            checkpoint = output / f"model_{runner.current_learning_iteration}.pt"
+            remaining -= count
+            passed = validation_due and _validate(checkpoint, backend, env_cfg.episode_seconds, perturbed=varied)
+            if passed or not remaining:
+                break
+            # RSL-RL records the last completed index. Continue with the next index.
+            runner.current_learning_iteration += 1
+            if varied:
+                env.start_stage = sum(end >= boundary for boundary in boundaries)
+        (output / "outcome.json").write_text(json.dumps({
+            "validation_gate_passed": passed, "final_checkpoint": checkpoint.name,
+            "completed_env_steps": (iterations - remaining) * steps * env.num_envs,
+        }, indent=2) + "\n", encoding="utf-8")
+        return checkpoint
     finally:
         gs.destroy()
 
@@ -125,15 +262,29 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--envs", type=int, default=64)
-    parser.add_argument("--episode-seconds", type=float, default=10.0)
+    parser.add_argument("--episode-seconds", type=float)
     parser.add_argument("--iterations", type=int, default=2)
     parser.add_argument("--steps", type=int, default=24)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--seed", type=int, help="Defaults to 0 for a fresh run or the recorded seed for P1b resume")
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--schedule", choices=("adaptive", "fixed"), default="adaptive")
+    parser.add_argument("--directional-action-scale", action="store_true")
+    parser.add_argument("--p1b", action="store_true", help="Enable the perturbed-start standing curriculum")
+    parser.add_argument("--validate-every", type=int, help="Check the 1,000-episode phase gate every N updates")
+    parser.add_argument("--profile", type=Path, help="Record the batch-size selection and profile results in run.json")
+    checkpoint_source = parser.add_mutually_exclusive_group()
+    checkpoint_source.add_argument("--resume", type=Path)
+    checkpoint_source.add_argument("--warm-start", type=Path)
     args = parser.parse_args()
-    checkpoint = train(args.output, env_cfg=StandingConfig(num_envs=args.envs, episode_seconds=args.episode_seconds),
+    episode_seconds = args.episode_seconds if args.episode_seconds is not None else (20.0 if args.p1b else 10.0)
+    env_cfg = StandingConfig(num_envs=args.envs, episode_seconds=episode_seconds,
+                             directional_action_scale=args.directional_action_scale, perturbed_starts=args.p1b,
+                             observation_noise=args.p1b, domain_randomization=args.p1b)
+    checkpoint = train(args.output, env_cfg=env_cfg,
                        backend=args.backend, seed=args.seed, iterations=args.iterations,
-                       steps=args.steps, resume=args.resume)
+                       steps=args.steps, learning_rate=args.learning_rate, schedule=args.schedule, resume=args.resume,
+                       validate_every=args.validate_every, warm_start=args.warm_start,
+                       profile=json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else None)
     print(f"Saved {checkpoint}")
 
 

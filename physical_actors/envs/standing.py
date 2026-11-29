@@ -2,29 +2,36 @@
 
 from dataclasses import asdict
 from hashlib import sha256
-from math import ceil, isfinite, pi
+from math import ceil, isfinite, pi, radians
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 
 import genesis as gs
-from genesis.utils.geom import inv_quat, transform_by_quat
+from genesis.utils.geom import inv_quat, transform_by_quat, transform_quat_by_quat
 from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 import torch
 
 from physical_actors.actors.humanoid.rig import write_rig
-from physical_actors.tasks.standing import REWARD_WEIGHTS, StandingConfig, standing_terms
+from physical_actors.tasks.standing import (
+    DOMAIN_RANGES, FOOT_CONTACT_FLIP_PROBABILITY, OBSERVATION_NOISE, REWARD_WEIGHTS,
+    START_SPEED_LIMIT, START_STAGES, StandingConfig, standing_terms,
+)
 
 
 class StandingEnv(VecEnv):
-    """Nominal flat-ground task. Genesis must be initialized before construction."""
+    """Flat-ground task. Genesis must be initialized before construction."""
 
-    def __init__(self, cfg: StandingConfig):
+    def __init__(self, cfg: StandingConfig, *, initial_yaw=None, start_stage=0, pose_bank_seed=None,
+                 trial_seeds=None, trial_count=None):
         if min(cfg.num_envs, cfg.decimation) < 1 or any(
             not isfinite(value) or value <= 0
             for value in (cfg.physics_dt, cfg.episode_seconds, cfg.illegal_contact_seconds)
         ):
             raise ValueError("positive batch size, timing and decimation are required")
+        if not 0 <= start_stage < len(START_STAGES):
+            raise ValueError("invalid standing reset stage")
         self.cfg = cfg
         self.device = gs.device
         self.num_envs = cfg.num_envs
@@ -32,9 +39,13 @@ class StandingEnv(VecEnv):
         self.max_episode_length = ceil(cfg.episode_seconds / self.dt)
         self.illegal_contact_steps = ceil(cfg.illegal_contact_seconds / self.dt)
         sim = gs.options.SimOptions(dt=cfg.physics_dt)
-        self.scene = gs.Scene(sim_options=sim,
-                              rigid_options=gs.options.RigidOptions(enable_self_collision=True),
-                              show_viewer=False)
+        self.scene = gs.Scene(
+            sim_options=sim, show_viewer=False,
+            rigid_options=gs.options.RigidOptions(
+                enable_self_collision=True, batch_dofs_info=cfg.domain_randomization,
+                batch_links_info=cfg.domain_randomization,
+            ),
+        )
         self.ground = self.scene.add_entity(gs.morphs.Plane())
         with TemporaryDirectory(prefix="physical-actor-stand-") as directory:
             metadata = write_rig(directory)
@@ -55,7 +66,8 @@ class StandingEnv(VecEnv):
         self.nonfeet = [link.idx_local for link in self.robot.links if link.idx_local not in self.feet]
         self.link_start = self.robot.links[0].idx
         self.n_links = len(link_names)
-        self.weight_n = metadata["mass_kg"] * abs(sim.gravity[2])
+        self.mass_kg = metadata["mass_kg"]
+        self.weight_n = self.mass_kg * abs(sim.gravity[2])
 
         def joint_values(key):
             return torch.tensor([joint[key] for joint in joints], device=self.device)
@@ -69,16 +81,45 @@ class StandingEnv(VecEnv):
             | (self.high - cfg.action_margin_rad < self.neutral)
         ).any():
             raise ValueError("joint limit margin must leave every neutral target reachable")
+        action = {"mode": "offset_from_neutral", "clip": 1.0, "margin_rad": cfg.action_margin_rad}
+        task = asdict(cfg)
+        for option in ("perturbed_starts", "observation_noise", "domain_randomization"):
+            if not task[option]:
+                del task[option]
+        if cfg.directional_action_scale:
+            self.negative_scale = ((self.neutral - self.low) / 2).clamp(max=0.4)
+            self.positive_scale = ((self.high - self.neutral) / 2).clamp(max=0.4)
+            action.update(mode="directional_offset_from_neutral",
+                          negative_scale_rad=self.negative_scale.tolist(),
+                          positive_scale_rad=self.positive_scale.tolist())
+        else:
+            self.negative_scale = self.positive_scale = self.action_scale
+            # Preserve the contract hash of the original symmetric mapping.
+            del task["directional_action_scale"]
         self.pose_weight = torch.tensor([
             0.3 if joint["body"] == semantics["head"] or "_arm_" in joint["body"] else 1.0
             for joint in joints
         ], device=self.device)
-        self.robot.set_dofs_kp(joint_values("kp"), self.dofs)
-        self.robot.set_dofs_kv(joint_values("kd"), self.dofs)
-        self.robot.set_dofs_force_range(-self.caps, self.caps, self.dofs)
+        self.kp = joint_values("kp")
+        self.kd = joint_values("kd")
+        if cfg.domain_randomization:
+            self.domain = torch.empty((self.num_envs, len(DOMAIN_RANGES)), device=self.device)
+            self.domain_low, self.domain_high = self.domain.new_tensor(list(DOMAIN_RANGES.values())).unbind(1)
+            self.realized_caps = self.domain.new_empty((self.num_envs, self.num_actions))
+            # Genesis takes the maximum coefficient of the two contacting geoms.
+            self.ground.set_friction(1.0)
+            self.robot.set_friction(1.0)
+        else:
+            self.robot.set_dofs_kp(self.kp, self.dofs)
+            self.robot.set_dofs_kv(self.kd, self.dofs)
+            self.robot.set_dofs_force_range(-self.caps, self.caps, self.dofs)
+            self.realized_caps = self.caps
         self.reset_qpos = self.robot.get_qpos()[0].clone()
-        neutral_indices = [self.robot.get_joint(joint["name"]).q_start - self.robot.q_start for joint in joints]
-        self.reset_qpos[neutral_indices] = self.neutral
+        self.joint_qpos = [self.robot.get_joint(joint["name"]).q_start - self.robot.q_start for joint in joints]
+        self.reset_qpos[self.joint_qpos] = self.neutral
+        root_joint = self.robot.get_link(semantics["root"]).joints[0]
+        root_dof = root_joint.dof_start - self.robot.dof_start
+        self.root_dofs = list(range(root_dof, root_dof + 6))
         self.nominal_height = self.reset_qpos[2].item()
         self.reset_qpos[2] += cfg.reset_clearance_m
         self.previous_action = torch.zeros((self.num_envs, self.num_actions), device=self.device)
@@ -87,12 +128,20 @@ class StandingEnv(VecEnv):
         self.episode_return = torch.zeros(self.num_envs, device=self.device)
         self.term_sums = torch.zeros((self.num_envs, len(REWARD_WEIGHTS)), device=self.device)
         self.gravity_dir = torch.tensor([0., 0., -1.], device=self.device)
+        self.noise_rng = None
+        self.noise_batch_size = self.num_envs
+        if trial_seeds is not None:
+            if len(trial_seeds) != self.num_envs or trial_count is None or trial_count < self.num_envs:
+                raise ValueError("evaluation requires one trial seed per environment and a fixed split size")
+            self.noise_batch_size = trial_count
+            if cfg.observation_noise:
+                self.noise_rng = torch.Generator(device=self.device).manual_seed(trial_seeds[0] + 1)
         self.contract = {
             "contract_version": 1, "actor": "humanoid_v0", "mjcf_sha256": rig_hash,
             "frame": metadata["frame"], "physics_dt": cfg.physics_dt,
             "decimation": cfg.decimation, "solver_substeps": sim.substeps,
             "joints": joints, "links": link_names, "semantics": semantics,
-            "action": {"mode": "offset_from_neutral", "clip": 1.0, "margin_rad": cfg.action_margin_rad},
+            "action": action,
             "obs_actor": [
                 ["root_angular_velocity", 3, "root", "rad/s", 0.25],
                 ["gravity_direction", 3, "root", "unit vector", 1.0],
@@ -110,23 +159,164 @@ class StandingEnv(VecEnv):
                 ["link_ground_contact", self.n_links, "ground", "flag", 1.0],
             ],
             "obs_term_fields": ["name", "dim", "frame", "unit_before_scaling", "scale"],
-            "noise": False, "task": asdict(cfg), "reward_weights": REWARD_WEIGHTS,
+            "noise": False, "task": task, "reward_weights": REWARD_WEIGHTS,
         }
-        self._reset(torch.arange(self.num_envs, device=self.device))
-        self.observations = self._observations(
+        if initial_yaw is not None:
+            initial_yaw = torch.as_tensor(initial_yaw, dtype=self.reset_qpos.dtype, device=self.device)
+            if initial_yaw.shape != (self.num_envs,) or not torch.isfinite(initial_yaw).all():
+                raise ValueError("initial_yaw must contain one finite angle per environment")
+        if cfg.perturbed_starts:
+            self.start_stage = start_stage
+            if trial_seeds is None:
+                bank_seed = torch.initial_seed() if pose_bank_seed is None else pose_bank_seed
+                self.reset_poses = self._build_reset_poses(bank_seed)
+            else:
+                self.reset_poses = {start_stage: self._build_trial_poses(trial_seeds, start_stage)}
+            self.contract["reset_perturbations"] = {
+                "stages_joint_rad_and_tilt_deg": START_STAGES,
+                "root_linear_speed_limit_mps": START_SPEED_LIMIT,
+                "root_angular_speed_limit_radps": START_SPEED_LIMIT,
+                "pose_sampling": "collision-filtered bank per stage",
+                "bank_seed_source": "run or scenario seed", "bank_size_per_stage": "num_envs",
+                "fixed_yaw_pose_sampling": "one bank entry per environment",
+            }
+        if cfg.observation_noise:
+            self.contract["noise"] = {
+                "uniform_half_width_before_scaling": OBSERVATION_NOISE,
+                "contact_flip_probability": FOOT_CONTACT_FLIP_PROBABILITY,
+            }
+            self.noise_scale = self.neutral.new_tensor([
+                OBSERVATION_NOISE.get(name, 0) * scale
+                for name, dim, _, _, scale in self.contract["obs_actor"]
+                for _ in range(dim)
+            ])
+        if cfg.domain_randomization:
+            self.contract["domain_randomization"] = DOMAIN_RANGES
+            self.contract["obs_critic_extra"] += [
+                [name, 1, "environment", "steps" if name == "action_delay_steps" else "unitless", 1.0]
+                for name in DOMAIN_RANGES
+            ]
+        if cfg.perturbed_starts or cfg.observation_noise or cfg.domain_randomization:
+            self.contract["contract_version"] = 2
+        self.reset_all(yaw=initial_yaw, trial_seeds=trial_seeds)
+
+    def reset_all(self, *, yaw=None, trial_seeds=None):
+        self._reset(torch.arange(self.num_envs, device=self.device), yaw=yaw, trial_seeds=trial_seeds)
+        self.observations = self._with_observation_noise(self._observations(
             torch.zeros((self.num_envs, self.n_links, 3), device=self.device),
             torch.zeros((self.num_envs, self.n_links), dtype=torch.bool, device=self.device),
-        )
+        ))
 
-    def _reset(self, ids):
+    def _build_reset_poses(self, seed):
+        """Screen poses before rollouts so collision detection never touches live neighbors."""
+        rng = torch.Generator(device=self.device).manual_seed(seed)
+        n = self.num_envs
+        banks = []
+        for joint_rad, tilt_deg in START_STAGES:
+            low = (self.low + self.cfg.action_margin_rad).clamp(min=-joint_rad)
+            high = (self.high - self.cfg.action_margin_rad).clamp(max=joint_rad)
+            accepted = []
+            remaining = n
+            for _ in range(64):
+                pose = self.reset_qpos.repeat(n, 1)
+                pose[:, self.joint_qpos] = low + torch.rand(
+                    (n, self.num_actions), device=self.device, generator=rng
+                ) * (high - low)
+                axis = torch.rand(n, device=self.device, generator=rng) * (2 * pi)
+                half_tilt = torch.rand(n, device=self.device, generator=rng) * (radians(tilt_deg) / 2)
+                collided = self._screen_reset_poses(pose, axis, half_tilt)
+                valid = pose[~collided][:remaining]
+                accepted.append(valid)
+                remaining -= len(valid)
+                if remaining == 0:
+                    break
+            if remaining:
+                raise RuntimeError(f"could not construct {n} collision-free standing poses at stage {tilt_deg} degrees")
+            banks.append(torch.cat(accepted))
+        return banks
+
+    def _screen_reset_poses(self, pose, axis, half_tilt):
+        pose[:, 3] = half_tilt.cos()
+        pose[:, 4] = axis.cos() * half_tilt.sin()
+        pose[:, 5] = axis.sin() * half_tilt.sin()
+        pose[:, 6] = 0
+        self.robot.set_qpos(pose, zero_velocity=True)
+        lowest = self.robot.get_AABB(allow_fast_approx=True)[:, 0, 2]
+        pose[:, 2] += self.cfg.reset_clearance_m - lowest
+        self.robot.set_qpos(pose, zero_velocity=True)
+        # Genesis runs detection for the full batch. Read the batched contact results.
+        self.robot.detect_collision()
+        return self.robot.get_contacts(is_padded=True)["valid_mask"].any(dim=1)
+
+    def _build_trial_poses(self, seeds, stage):
+        joint_rad, tilt_deg = START_STAGES[stage]
+        low = (self.low + self.cfg.action_margin_rad).clamp(min=-joint_rad)
+        high = (self.high - self.cfg.action_margin_rad).clamp(max=joint_rad)
+        streams = [Random(f"pose:{seed}") for seed in seeds]
+        poses = self.reset_qpos.repeat(self.num_envs, 1)
+        pending = torch.ones(self.num_envs, device=self.device, dtype=torch.bool)
+        for _ in range(64):
+            pose = self.reset_qpos.repeat(self.num_envs, 1)
+            samples = pose.new_tensor([[rng.random() for _ in range(self.num_actions + 2)] for rng in streams])
+            pose[:, self.joint_qpos] = low + samples[:, :-2] * (high - low)
+            collided = self._screen_reset_poses(pose, samples[:, -2] * (2 * pi),
+                                                samples[:, -1] * (radians(tilt_deg) / 2))
+            accepted = pending & ~collided
+            poses[accepted] = pose[accepted]
+            pending &= collided
+            if not pending.any():
+                return poses
+        failed = [seed for seed, remaining in zip(seeds, pending.tolist()) if remaining]
+        raise RuntimeError(f"could not construct collision-free starts for trials {failed}")
+
+    def _randomize_domain(self, ids, streams):
+        if streams is None:
+            samples = torch.rand((ids.numel(), len(DOMAIN_RANGES)), device=self.device)
+        else:
+            samples = self.domain.new_tensor([[rng.random() for _ in DOMAIN_RANGES] for rng in streams])
+        params = self.domain_low + samples * (self.domain_high - self.domain_low)
+        params[:, -1] = (params[:, -1] >= 0.5).float()
+        self.domain[ids] = params
+        friction, mass, kp, kd, torque, _ = params.T
+        self.ground.set_friction_ratio(friction[:, None], envs_idx=ids)
+        self.robot.set_friction_ratio(friction[:, None].expand(-1, self.n_links), envs_idx=ids)
+        self.robot.set_mass(mass * self.mass_kg, envs_idx=ids)
+        self.robot.set_dofs_kp(kp[:, None] * self.kp, self.dofs, envs_idx=ids)
+        self.robot.set_dofs_kv(kd[:, None] * self.kd, self.dofs, envs_idx=ids)
+        caps = torque[:, None] * self.caps
+        self.robot.set_dofs_force_range(-caps, caps, self.dofs, envs_idx=ids)
+        self.realized_caps[ids] = caps
+
+    def _reset(self, ids, *, yaw=None, trial_seeds=None):
         if not ids.numel():
             return
-        qpos = self.reset_qpos.repeat(ids.numel(), 1)
-        half_yaw = (torch.rand(ids.numel(), device=self.device) - 0.5) * pi
-        qpos[:, 3] = half_yaw.cos()
-        qpos[:, 4:6] = 0
-        qpos[:, 6] = half_yaw.sin()
+        half_yaw = (torch.rand(ids.numel(), device=self.device) - 0.5) * pi if yaw is None else yaw / 2
+        zero = torch.zeros_like(half_yaw)
+        orientation = torch.stack((half_yaw.cos(), zero, zero, half_yaw.sin()), dim=1)
+        if self.cfg.perturbed_starts:
+            candidates = self.reset_poses[self.start_stage]
+            poses = ids if yaw is not None or trial_seeds is not None else torch.randint(
+                len(candidates), (ids.numel(),), device=self.device
+            )
+            qpos = candidates[poses]
+            qpos[:, 3:7] = transform_quat_by_quat(qpos[:, 3:7], orientation)
+        else:
+            qpos = self.reset_qpos.repeat(ids.numel(), 1)
+            qpos[:, 3:7] = orientation
+        streams = None if trial_seeds is None else [Random(f"reset:{seed}") for seed in trial_seeds]
+        if self.cfg.domain_randomization:
+            self._randomize_domain(ids, streams)
         self.robot.set_qpos(qpos, envs_idx=ids, zero_velocity=True)
+        if self.cfg.perturbed_starts:
+            # Uniform directions and magnitudes, separately bounded for linear and angular velocity.
+            if streams is None:
+                velocity = torch.randn((ids.numel(), 2, 3), device=self.device)
+                speed = torch.rand((ids.numel(), 2, 1), device=self.device)
+            else:
+                velocity = qpos.new_tensor([[rng.gauss(0, 1) for _ in range(6)] for rng in streams]).reshape(-1, 2, 3)
+                speed = qpos.new_tensor([[rng.random(), rng.random()] for rng in streams]).unsqueeze(2)
+            velocity = torch.nn.functional.normalize(velocity, dim=2) * (speed * START_SPEED_LIMIT)
+            self.robot.set_dofs_velocity(velocity.flatten(1), self.root_dofs, envs_idx=ids)
         self.robot.control_dofs_position(self.neutral.expand(ids.numel(), -1), self.dofs, envs_idx=ids)
         self.episode_length_buf[ids] = 0
         self.illegal_contact_count[ids] = 0
@@ -166,32 +356,55 @@ class StandingEnv(VecEnv):
         critic_extra = torch.cat((
             height, velocity, forces[:, self.feet].flatten(1) / self.weight_n, contact.float(),
         ), dim=1)
+        if self.cfg.domain_randomization:
+            critic_extra = torch.cat((critic_extra, self.domain), dim=1)
         return TensorDict({"actor": actor, "critic_extra": critic_extra}, batch_size=[self.num_envs])
+
+    def _with_observation_noise(self, obs):
+        if self.cfg.observation_noise:
+            actor = obs["actor"]
+            # Draw a full split during evaluation so shorter prefixes see the same noise.
+            noise = torch.rand((self.noise_batch_size, actor.shape[1]), device=self.device, generator=self.noise_rng)
+            actor += (noise[:self.num_envs] * 2 - 1) * self.noise_scale
+            flags = actor[:, -len(self.feet):]
+            flips = torch.rand((self.noise_batch_size, len(self.feet)), device=self.device, generator=self.noise_rng)
+            flips = flips[:self.num_envs] < FOOT_CONTACT_FLIP_PROBABILITY
+            flags.copy_(torch.where(flips, 1 - flags, flags))
+        return obs
 
     def get_observations(self):
         return self.observations
 
-    def step(self, actions):
+    def _position_targets(self, clipped_actions):
+        scale = torch.where(clipped_actions < 0, self.negative_scale, self.positive_scale)
+        margin = self.cfg.action_margin_rad
+        return (self.neutral + clipped_actions * scale).clamp(self.low + margin, self.high - margin)
+
+    def step(self, actions, *, collect_metrics=False):
         cfg = self.cfg
         if actions.shape != self.previous_action.shape:
             raise ValueError(f"expected actions with shape {tuple(self.previous_action.shape)}")
         invalid_action = ~torch.isfinite(actions).all(dim=1)
         actions = torch.where(invalid_action[:, None], 0, actions.clamp(-1, 1))
-        target = (self.neutral + actions * self.action_scale).clamp(
-            self.low + cfg.action_margin_rad, self.high - cfg.action_margin_rad
-        )
+        applied = actions
+        if cfg.domain_randomization:
+            applied = torch.where(self.domain[:, -1:] == 1, self.previous_action, actions)
+        target = self._position_targets(applied)
         self.robot.control_dofs_position(target, self.dofs)
         forces = torch.zeros((self.num_envs, self.n_links, 3), device=self.device)
         contact = torch.zeros((self.num_envs, self.n_links), dtype=torch.bool, device=self.device)
         torque_fraction = torch.zeros_like(actions)
+        if collect_metrics:
+            saturated_samples = torch.zeros_like(self.episode_length_buf)
         for _ in range(cfg.decimation):
             self.scene.step()
             sample = self._ground_forces()
             forces += sample
             contact |= sample[..., 2] > cfg.contact_threshold_n
-            torque_fraction = torch.maximum(
-                torque_fraction, (self.robot.get_dofs_control_force(self.dofs) / self.caps).abs()
-            )
+            torque_sample = (self.robot.get_dofs_control_force(self.dofs) / self.realized_caps).abs()
+            torque_fraction = torch.maximum(torque_fraction, torque_sample)
+            if collect_metrics:
+                saturated_samples += (torque_sample >= 0.95).sum(dim=1)
         forces /= cfg.decimation
         self.episode_length_buf += 1
         illegal = contact[:, self.nonfeet].sum(dim=1)
@@ -217,12 +430,15 @@ class StandingEnv(VecEnv):
         failed = fault | invalid_action | too_tilted | too_low | persistent_contact
         time_out = (self.episode_length_buf >= self.max_episode_length) & ~failed
         done = failed | time_out
+        height_error = positions[:, 0, 2] - self.nominal_height
+        foot_speed = velocities[:, 1:, :2].norm(dim=2)
+        weight_n = self.weight_n * self.domain[:, 1] if cfg.domain_randomization else self.weight_n
         terms = standing_terms(
-            tilt=tilt, height_error=positions[:, 0, 2] - self.nominal_height,
+            tilt=tilt, height_error=height_error,
             pose_error=((q - self.neutral).square() * self.pose_weight).mean(dim=1),
             root_velocity=velocities[:, 0], root_angular_velocity=angular,
-            support=forces[:, self.feet, 2].sum(dim=1) / self.weight_n,
-            illegal_contacts=illegal, foot_speed=velocities[:, 1:, :2].norm(dim=2),
+            support=forces[:, self.feet, 2].sum(dim=1) / weight_n,
+            illegal_contacts=illegal, foot_speed=foot_speed,
             foot_contact=contact[:, self.feet], action_change=action_change,
             torque_fraction=torque_fraction, joint_velocity=qdot,
             range_fraction=2 * (q - self.low) / (self.high - self.low) - 1, failed=failed,
@@ -241,6 +457,19 @@ class StandingEnv(VecEnv):
                     "/end/simulation_fault": fault.float().mean(),
                     "/end/invalid_action": invalid_action.float().mean()})
         ids = done.nonzero(as_tuple=True)[0]
+        extras = {"time_outs": time_out, "log": log}
+        if collect_metrics:
+            extras["standing_metrics"] = {
+                "tilt_deg": tilt.rad2deg(),
+                "height_error_m": height_error.abs(),
+                "saturated_fraction": saturated_samples.float() / (self.num_actions * cfg.decimation),
+                "joint_limit_fraction": ((q <= self.low) | (q >= self.high)).float().mean(dim=1),
+                "foot_slip_m": (foot_speed * contact[:, self.feet]).sum(dim=1) * self.dt,
+                "pelvis_xy_m": positions[:, 0, :2],
+                "pelvis_horizontal_speed_mps": velocities[:, 0, :2].norm(dim=1),
+                "simulation_fault": fault,
+                "invalid_action": invalid_action,
+            }
         if ids.numel():
             log["/episode/return"] = self.episode_return[ids].mean()
             log.update({f"/episode_reward/{name}": self.term_sums[ids, index].mean()
@@ -249,5 +478,5 @@ class StandingEnv(VecEnv):
             forces[ids] = 0
             contact[ids] = False
             obs = self._observations(forces, contact)
-        self.observations = obs
-        return obs, rewards, done, {"time_outs": time_out, "log": log}
+        self.observations = self._with_observation_noise(obs)
+        return self.observations, rewards, done, extras

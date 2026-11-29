@@ -1,4 +1,4 @@
-"""Nominal standing task and reward terms."""
+"""Standing task settings and reward terms."""
 
 from dataclasses import dataclass
 
@@ -16,6 +16,30 @@ class StandingConfig:
     min_pelvis_height_m: float = 0.45
     min_head_height_m: float = 0.65
     action_margin_rad: float = 0.02
+    directional_action_scale: bool = False
+    perturbed_starts: bool = False
+    observation_noise: bool = False
+    domain_randomization: bool = False
+
+
+START_STAGES = ((0.1, 5), (0.2, 10), (0.3, 15))
+START_SPEED_LIMIT = 0.3
+OBSERVATION_NOISE = {
+    "root_angular_velocity": 0.2,
+    "gravity_direction": 0.05,
+    "root_linear_velocity": 0.1,
+    "joint_position_offset": 0.01,
+    "joint_velocity": 1.5,
+}
+FOOT_CONTACT_FLIP_PROBABILITY = 0.01
+DOMAIN_RANGES = {
+    "friction": (0.5, 1.25),
+    "mass_scale": (0.9, 1.1),
+    "kp_scale": (0.9, 1.1),
+    "kd_scale": (0.9, 1.1),
+    "torque_cap_scale": (0.9, 1.1),
+    "action_delay_steps": (0, 1),
+}
 
 
 REWARD_WEIGHTS = {

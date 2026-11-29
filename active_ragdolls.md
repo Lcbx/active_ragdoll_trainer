@@ -1,6 +1,6 @@
 # Physical actor training: refined design plan
 
-*Asset inspection, a provisional humanoid, and a first batched standing environment with a PPO entry point are implemented. Rig calibration and evaluation of a learned standing policy are pending. Numerical settings below are starting values unless identified as measurements.*
+*Asset inspection, a provisional humanoid, batched standing training, and nominal standing evaluation are implemented. Learned policies from three training seeds met the P1a numerical gates. The P1b environment, curriculum and evaluation protocol are implemented. Rig calibration and P1b policy validation are pending. Numerical settings below are starting values unless identified as measurements.*
 
 ## 1. Goal and scope
 
@@ -90,7 +90,7 @@ With 4096 envs and 24 steps per rollout, one iteration is 98,304 env-steps, abou
 How to use these numbers:
 
 - Budgets are **caps**. Each phase stops when its evaluation gate (section 10) is met on validation scenarios, not when the budget is spent. Budgets are per seed; three seeds triple them.
-- Wall clock is env-steps divided by throughput, which is **unmeasured**. For 500 M env-steps: 6.9 h at 20k env-steps/s, 2.8 h at 50k, 1.4 h at 100k.
+- Wall clock for training is env-steps divided by measured throughput, plus evaluation and setup. The nominal standing profile reached 156,366 env-steps/s on the RTX 5060 Ti at 8,192 envs. Later phases need their own measurements.
 - Before P1a, profile throughput and GPU memory at 256, 1024, 4096 and 8192 envs. Choose the smallest env count on the throughput plateau, and record the result in the run metadata.
 - Use 32 to 48 steps per env for get-up and fall protection, where credit must span longer horizons.
 
@@ -300,9 +300,15 @@ Key names depend on the installed version; verify against it.
 ### 2. Establish training and standing
 
 - [x] Bring up the nominal batched standing env, RSL-RL PPO entry point, run metadata, checkpoint save and resume, and a short integration smoke. See the [standing run instructions](physical_actors/actors/humanoid/README.md#standing-training).
-- [ ] Freeze contract version 1 (sections 5 and 6) and run the reward sanity tests (7.7).
-- [ ] Profile throughput and memory (4.2), then train P1a, then P1b.
-- [ ] Inspect reward components and behavior, not just total reward. Preserve a reproducible standing baseline before expanding the task.
+- [x] Add deterministic nominal standing evaluation with paired validation and test starts and per-episode metrics. See the [evaluation commands](physical_actors/actors/humanoid/README.md#standing-evaluation).
+- The initial PPO run and two equal-budget fixed-rate reruns fell sooner than neutral PD on paired validation starts. An ankle feedback baseline survived all 64 pilot test starts on the same rig, with 0.089 degrees mean tilt. See the [pilot results](physical_actors/actors/humanoid/README.md#standing-evaluation).
+- [x] Freeze the nominal P1a contract version 1 and run the applicable reward sanity checks (7.7). Seed 0 outscored zero torque and random actions. The nonzero-command check belongs to P2.
+- [x] Profile throughput and memory (4.2). [Standing profile](physical_actors/actors/humanoid/README.md#p1a-batch-profile)
+- [x] Train P1a and evaluate validation-selected checkpoints on 1,000 paired test starts per seed. [P1a results](physical_actors/actors/humanoid/README.md#p1a-learned-standing)
+- [x] Implement collision-screened P1b starts, observation noise, mild randomization and the standing curriculum.
+- [x] Complete the first P1b run at the lower planned environment-step budget. Seed 0 reached 64.8% varied survival at its best checkpoint and 0.6% kick recovery at its best checkpoint, below the gates. [P1b validation results](physical_actors/actors/humanoid/README.md#seed-0-validation)
+- [ ] Train P1b across seeds and evaluate validation-selected checkpoints on paired varied, nominal and kick test trials.
+- [x] Inspect P1a rewards and representative rollouts. Preserve the selected checkpoints and the ankle-feedback baseline. For P1b, track the floor drift seen in seed 2 and the knee-limit exposure seen in seed 0.
 
 ### 3. Learn coordinated movement
 
