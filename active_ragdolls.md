@@ -1,0 +1,326 @@
+# Physical actor training: refined design plan
+
+*Plan only. No training module, validated humanoid or trained policy exists in this workspace yet. Every number below is a starting value to tune and validate, not a measured result. Revised 29 November 2026.*
+
+## 1. Goal and scope
+
+Build a Python module that trains physically simulated actors with GPU-batched Genesis World (`genesis-world`), RSL-RL (`rsl_rl`) and PyTorch. The first actor is a humanoid that should eventually stand, move on command, recover from disturbances, protect itself during falls and get up. Following an animation is an optional task and control mode. Other actors are added through their own rig and task configuration; a general morphology framework is not a prerequisite for the humanoid.
+
+The starting assets are `dummy_rigged.glb` and `dummy_animations.npz`. Their skeleton, coordinate conventions and animation contents are not yet inspected. A visual rig is not a physical model: collision geometry, joint axes and limits, mass properties and actuators must be authored or derived, then validated.
+
+**Hard rules.** The root is free and every joint is driven by physically applied motors; nothing moves the actor kinematically during a rollout. Autonomous evaluation uses no reference phase, scripted steps, root assistance or advance knowledge of disturbances.
+
+**Out of scope for the first milestone:** sim-to-real transfer, terrain, vision, object interaction, finger control and a generic morphology framework.
+
+## 2. Decisions at a glance
+
+| Topic | Starting decision |
+| --- | --- |
+| Timing | 120 Hz physics, 60 Hz control (decimation 2), both configurable |
+| Actuation | PD joint-position targets with per-joint torque caps, applied by simulated motors |
+| Action | N values in \[-1, 1\] (N = actuated DoF, roughly 20 to 28), mapped to offsets from the neutral pose |
+| Actor observation | Egocentric proprioception, about 90 dims for N = 26; no world position or world yaw |
+| Critic observation | Actor observation plus privileged simulator state (asymmetric actor-critic) |
+| Rewards | Bounded exponential task terms, small normalized penalties, per-term logging, penalty only on failure terminations |
+| Algorithm | RSL-RL PPO with feed-forward MLP actor and critic |
+| Scale | 64 to 256 envs for smoke tests; 2048 to 4096 for training once throughput is profiled |
+
+## 3. Module layout
+
+```
+physical_actors/
+  actors/humanoid/  rig definition (bodies, joints, limits, gains, torque caps, neutral pose,
+                    semantic names), GLB-to-sim asset build, mapping to the visual skeleton
+  envs/             scene, step/reset loop, observation, action, reward, termination,
+                    disturbance and randomization terms
+  tasks/            stand, locomotion, track_clip, recover, fall, getup (term lists, weights,
+                    reset distributions, command sampling)
+  train/            RSL-RL adapter, train entry point, run directory and contract writer
+  eval/             scenario suites, deterministic rollouts, metrics, replay
+  refs/             clip import, retargeting, feasibility checks (optional)
+```
+
+- The environment reads semantic names (feet, pelvis, torso, head, hands, illegal-contact bodies) from the actor definition. No hard-coded link or DoF indices.
+- A task config selects observation terms, reward terms and weights, terminations, reset distributions, command sampling and disturbances. A new actor supplies a rig definition and a task config.
+- Every training run writes a **contract file** next to its checkpoints. It is the single source of truth for ordering, units and scaling:
+
+```
+contract_version: 1
+actor: humanoid_v0            # plus rig file hash
+dt_physics: 0.008333
+decimation: 2
+joints: [ ...N names in fixed order... ]
+action: {mode: offset_from_neutral, clip: 1.0, scale_rad: [...], kp: [...], kd: [...], torque_cap: [...]}
+obs_actor: [{name: root_ang_vel, dim: 3, frame: root, scale: 0.25, noise: 0.2}, ...]
+obs_critic_extra: [...]
+```
+
+## 4. Timing and simulation budget
+
+### 4.1 Definitions and the control loop
+
+- **Physics step:** one `dt` of 1/120 s. **Control step:** `decimation` (2) physics steps, 1/60 s. **Rollout:** `num_steps_per_env` control steps per env (24 to start). **Iteration:** one rollout across all envs plus one PPO update. **Env-step:** one control step of one env; budgets below are counted in env-steps.
+- Genesis has its own solver substeps setting. Keep it at the default unless stability demands more, and record it in the run metadata so it is not confused with decimation.
+
+One control step, in order:
+
+1. Policy outputs `a_t` in \[-1, 1\]^N (clipped).
+2. Targets: `q_target = clip(q_neutral + s * a_t, limits with margin)`.
+3. For each of the 2 physics steps: hold the PD target, step physics, and accumulate contact forces (keep both the maximum and the sum so brief impacts are not lost between control steps).
+4. Compute rewards, failure terminations and time-limit truncations; log terms.
+5. Reset finished envs independently (state, previous action, air-time counters, push timers, any history buffers).
+6. Compute the next observation, after reset for the envs that reset.
+
+### 4.2 Budgets per training phase
+
+With 4096 envs and 24 steps per rollout, one iteration is 98,304 env-steps, about 27 minutes of simulated actor time (1M env-steps is about 4.6 hours). Phases map to the implementation steps in section 11: P0 to P1b belong to step 2, P2 to step 3, P3 to P4b to step 4.
+
+| Phase | Task | Envs | Episode | Iterations | Env-steps |
+| --- | --- | --- | --- | --- | --- |
+| P0 | Smoke and integration (not evidence of skill) | 64 to 256 | 5 s (300) | 20 to 50 | 0.03 to 0.3 M |
+| P1a | Quiet standing, fixed valid start | 4096 | 10 s (600) | 300 to 1,000 | 30 to 100 M |
+| P1b | Standing with start variation, noise, mild randomization | 4096 | 20 s (1,200) | 1,000 to 2,000 | 100 to 200 M |
+| P2 | Velocity and heading commands, start and stop | 4096 | 20 s (1,200) | 5,000 to 15,000 | 0.5 to 1.5 B |
+| P2T | Optional clip tracking (per clip set) | 4096 | clip length, 10 s max | 3,000 to 10,000 | 0.3 to 1 B |
+| P3 | Push recovery, fine-tuned from P1b or P2 | 4096 | 20 s (1,200) | 2,000 to 5,000 | 0.2 to 0.5 B |
+| P4a | Fall protection | 4096 | 6 s (360) | 1,000 to 3,000 | 0.1 to 0.3 B |
+| P4b | Get-up | 4096 | 12 s (720) | 3,000 to 10,000 | 0.3 to 1 B |
+| P5 | Second morphology (interface validation) | 256 to 1024 | task-specific | smoke, then 100 to 300 | under 0.03 B |
+
+How to use these numbers:
+
+- Budgets are **caps**. Each phase stops when its evaluation gate (section 10) is met on validation scenarios, not when the budget is spent. Budgets are per seed; three seeds triple them.
+- Wall clock is env-steps divided by throughput, which is **unmeasured**. For 500 M env-steps: 6.9 h at 20k env-steps/s, 2.8 h at 50k, 1.4 h at 100k.
+- Before P1a, profile throughput and GPU memory at 256, 1024, 4096 and 8192 envs. Choose the smallest env count on the throughput plateau, and record the result in the run metadata.
+- Use 32 to 48 steps per env for get-up and fall protection, where credit must span longer horizons.
+
+## 5. Observations
+
+### 5.1 Principles
+
+- Egocentric and yaw-invariant: no world position, no world yaw. Heading enters only through the command.
+- The **dimension and order stay stable across phases**. Terms a phase does not use are zero-filled (for example the command during standing) so a checkpoint can warm-start the next phase.
+- The actor never sees disturbances, reference phase or the future, except in tracking mode, which gets its own contract version.
+- Fixed per-term scales plus RSL-RL empirical normalization (ablate whether both are needed). Observation noise is off in P1a and on from P1b.
+
+### 5.2 Actor observation (example for N = 26, 92 dims)
+
+| Term | Dim | Frame and unit | Scale | Noise from P1b |
+| --- | --- | --- | --- | --- |
+| Root angular velocity | 3 | root frame, rad/s | 0.25 | 0.2 |
+| Gravity direction | 3 | unit vector in root frame | 1 | 0.05 |
+| Root linear velocity | 3 | root frame, m/s | 2.0 | 0.1 |
+| Command (vx, vy, yaw rate) | 3 | heading-aligned frame; zeros in standing | 1 | none |
+| Joint positions minus neutral | N | rad | 1 | 0.01 |
+| Joint velocities | N | rad/s | 0.05 | 1.5 |
+| Previous action | N | \[-1, 1\] | 1 | none |
+| Foot contact flags | 2 | left and right, force above threshold | 1 | 1% random flip |
+
+Decisions to record in the contract:
+
+- Root linear velocity is not available from an IMU. It is included by default because this is a simulated character with full state, and removing it is a planned ablation.
+- Start with a single frame plus previous action. Add a short history (3 to 5 frames) or a recurrent policy only if recovery or get-up needs it, as a new contract version.
+- Fall protection and get-up add per-body contact flags (M bodies) to the actor observation, since foot flags alone are not enough there.
+
+### 5.3 Critic extras (privileged)
+
+Root height above ground (1), world-frame root linear velocity (3), per-foot contact force vectors (6), per-body contact flags (M), current external push force or velocity kick (3), time since last push (1), and the randomized parameters of the env: friction, mass scale, kp/kd scale, torque-cap scale (about 4). Use the asymmetric observation-group mechanism of the installed RSL-RL version (verify the name and format).
+
+## 6. Actions
+
+**Mapping.** The policy emits N values, clipped to \[-1, 1\]. Each becomes a joint target: `q_target_j = clip(q_neutral_j + s_j * a_j, q_min_j + m, q_max_j - m)` with margin `m` of about 0.02 rad. Start with `s_j` of 0.25 to 0.5 rad per joint group, never more than half the available range on either side. Use larger scales for get-up and fall protection, which need big excursions.
+
+**Motors.** Per-joint `kp`, `kd` and torque cap live in the rig definition. Starting values for a human-scale rig of about 75 kg (placeholders; scale with mass and validate with step responses):
+
+| Group | kp (N\*m/rad) | Torque cap (N\*m) |
+| --- | --- | --- |
+| Hips | 200 to 300 | 200 |
+| Knees | 250 to 350 | 250 to 300 |
+| Ankles | 60 to 100 | 80 to 100 |
+| Spine | 150 to 250 | 150 |
+| Neck | 20 to 40 | 30 |
+| Shoulders | 50 to 100 | 60 |
+| Elbows | 40 to 80 | 50 |
+
+Set `kd` to about `kp/20` to `kp/40` initially, then tune until a step response of about 0.3 rad overshoots under 10% and settles within about 0.15 s.
+
+**Implementation notes.**
+
+- Prefer Genesis's batched DOF position control with per-DOF gains and force ranges. First confirm that the force range also caps the PD output. If it does not, fall back to explicit torque PD, `tau = clip(kp*(q_target - q) - kd*qdot, +-cap)`, and check stability at 120 Hz: explicit PD with low-inertia joints can go unstable.
+- Ball joints: decompose into three orthogonal hinges unless the installed Genesis supports PD targets on spherical joints. Order the hinges so the large-range axis is not near a gimbal singularity.
+- Contract tests: per-joint sign test (positive action moves the joint the documented way), saturation test (large step stays under the cap, no NaN), neutral-pose hold under gravity with zero action (record the sag), step response per joint group.
+- Later phases may add a one-step action delay and a low-pass filter; record them in the contract.
+
+## 7. Rewards
+
+### 7.1 Framework
+
+- Each term is a registered function `f(env) -> Tensor[n_envs]` with a weight, parameters and an on/off switch. Total reward is the weighted sum, computed once per control step.
+- Positive task terms are bounded kernels `exp(-(error/sigma)^2)` in \[0, 1\]. Penalties are non-positive, normalized by physical limits so weights are comparable across joints.
+- Rewards are per control step, not scaled by `dt`. If the control rate changes, rescale the weights (or multiply by `dt/dt_ref`) and note it.
+- Failure terminations add a one-time penalty. Time-limit truncations do not, and they must be passed to PPO as truncations for value bootstrapping (RSL-RL has used a time-outs entry in the step info; verify in the installed version).
+- Log per term: mean per step, per-episode sum, fraction of envs where it is active, and total reward before and after any clipping. Also log termination reasons.
+- Bring up in this order: task terms with all penalties at zero, then add penalties one at a time while watching behavior.
+
+```
+@reward_term('upright', weight=1.0, sigma=0.3)
+def upright(env, sigma):
+    return torch.exp(-(env.tilt / sigma) ** 2)
+
+rew = sum(t.weight * t.fn(env, **t.params) for t in env.reward_terms if t.enabled)
+rew = rew - failure_penalty * env.failed          # failures only, never timeouts
+```
+
+**Gating.** Multiply pose, stillness and support terms by the upright term, so they cannot be earned while the actor is on the floor.
+
+### 7.2 Standing (P1a and P1b)
+
+`tilt` is the angle between the torso up axis and world up. Positive terms sum to 3.5 per step.
+
+| Term | Definition | Weight |
+| --- | --- | --- |
+| Upright | `exp(-(tilt/0.3)^2)` | 1.0 |
+| Height | `exp(-((h_pelvis - h_neutral)/0.1)^2)` | 1.0 |
+| Pose | `exp(-mean_j(c_j (q_j - q_neutral_j)^2) / 0.3^2)`, c\_j = 1 legs and spine, 0.3 arms and neck; gated | 0.5 |
+| Still | `exp(-(norm(v_xy)/0.15)^2 - (norm(w)/0.5)^2)`; gated | 0.5 |
+| Support | `min(1, sum of foot normal forces / body weight)` | 0.5 |
+| Illegal contact | count of non-foot bodies touching the ground, capped at 3 | -1.0 |
+| Foot slip | `sum over feet of contact * norm(v_foot_xy)` | -0.1 |
+| Action rate | `sum((a_t - a_t-1)^2)` | -0.01 |
+| Torque | `mean((tau/cap)^2)` | -0.1 |
+| Joint velocity | `mean((qdot/5 rad/s)^2)` | -0.02 |
+| Limit proximity | `mean(clip((abs(q_n) - 0.9)/0.1, 0, 1))`, q\_n = position normalized to \[-1, 1\] over the range | -0.2 |
+| Saturation | fraction of joints with abs(tau) at or above 0.95 cap | -0.1 |
+| Failure | one-time, on failure termination | -10 |
+
+### 7.3 Command following (P2)
+
+Keep upright, height and the penalties above; change or add:
+
+| Term | Definition | Weight |
+| --- | --- | --- |
+| Linear velocity tracking | `exp(-norm(v_cmd_xy - v_xy)^2 / 0.25^2)`, heading-aligned frame | 2.0 |
+| Yaw-rate tracking | `exp(-(w_cmd - w_z)^2 / 0.25^2)` | 1.0 |
+| Pose | sigma widened to 0.6 rad, arms at 0.1; weight 0.5 when command is near zero, 0.2 otherwise | 0.2 to 0.5 |
+| Foot air time | `sum over feet of (t_air - 0.25) * first_contact`, clipped to \[0, 0.15\], only when command norm exceeds 0.05 | 1.0 |
+| Flight | 1 if no foot is in contact | -1.0 |
+| Flat foot | `sum over feet of contact * foot_tilt^2` | -0.5 |
+| Feet spacing and self-contact | `max(0, d_min - d_feet)^2` plus any leg-leg or foot-foot contact | -1.0 |
+| Energy | `mean(abs(tau/cap) * abs(qdot)/5)` | -0.05 |
+| Action rate | as before, stronger for smooth stepping | -0.02 |
+
+**Command sampling.** Resample every 4 to 8 s. Start with vx in \[-0.3, 0.6\] m/s, vy in \[-0.2, 0.2\], yaw rate in \[-0.6, 0.6\] rad/s, and widen toward vx \[-0.6, 1.2\], vy \[-0.5, 0.5\], yaw rate \[-1.0, 1.0\] when tracking stays above 80% of the maximum. Make 15 to 20% of commands zero. Heading mode samples a target heading `psi*` and sets `w_cmd = clip(1.0 * wrap(psi* - psi), +-w_max)`. Low-pass the training command (time constant 0.3 to 0.5 s) but also evaluate on step commands, since starting and stopping must work for abrupt inputs.
+
+### 7.4 Optional clip tracking (P2T)
+
+A separate contract version. Observation adds clip phase (sin and cos) and K future reference frames (for example at +1, +2 and +4 control steps): reference joint targets and root-relative reference pose. Reward follows the DeepMimic structure as starting weights: pose `exp(-2 * sum_j angle_error_j^2)` at 0.65, joint velocity `exp(-0.1 * sum_j err^2)` at 0.1, end-effector positions in a root-relative frame `exp(-40 * sum_e err^2)` at 0.15, centre of mass `exp(-10 * err^2)` at 0.1. Initialize episodes from random clip phases (reference-state initialization) with small noise, and terminate early on large pose error or a fall. The reference is a target only; the physical root stays free. Validate the clip first (section 11, step 3) and regenerate it when the rig contract changes.
+
+### 7.5 Push recovery (P3)
+
+Rewards stay those of standing or command following. A push-specific reward would leak the disturbance, so the push schedule is the training stimulus, not a reward input.
+
+- **Push types:** a root velocity kick, or an external force on the pelvis, torso or shoulder for 0.1 to 0.3 s. Define strength as an impulse equal to `m_total * delta_v` so configs do not depend on actor mass.
+- **Schedule:** one push every 3 to 8 s, random horizontal direction in the actor frame, curriculum on `delta_v`: level 0 is 0.1 m/s, rising to about 0.8 m/s. Advance a level when survival over recent episodes exceeds 90%, and step back below 60%.
+- **Keep 25% of envs push-free** so quiet standing and walking are not forgotten.
+- Measure, do not reward, in-place versus stepped recovery (count steps, peak foot displacement).
+
+### 7.6 Fall protection and get-up (P4a, P4b)
+
+Use relaxed termination: relevant contacts are allowed and episodes end on timeout, settling or success.
+
+**Fall protection.** Start from a push or lean large enough to cause a fall. Penalize head contact force above a threshold and head impulse; penalize peak torso and spine load; penalize root downward speed at first non-foot contact; reward head height or head-to-ground distance while the torso is low. Allowed contacts (forearms, hands, hips) are not penalized. Contact force samples are not impulses: integrate force over time and validate with a drop test (a known mass dropped from a known height has impulse `m * delta_v`) before claiming protection. Settling means root speed under 0.1 m/s for 1 s.
+
+**Get-up.** Start from a buffer (10k or more) of settled fallen states (supine, prone, lateral) generated by simulating falls and random relaxed-motor drops, filtered for no penetration and low speed. Reward potential-style progress `clip((h_torso - h_start)/(h_stand - h_start), 0, 1)`, upright, feet-under-body (centre of mass close to feet centre), then the standing terms. Success is the standing gate held for 1 s, worth a one-time +10 and counted as success, not failure. Add a small time penalty (-0.01 per step) so lying still is not optimal.
+
+### 7.7 Reward sanity tests (automated, run before long training)
+
+1. A scripted upright, still pose earns close to the per-step maximum.
+2. The same actor collapsed or lying earns under 25% of that over 10 s.
+3. Zero-torque and random-action policies earn less than the upright pose and less than a trained policy.
+4. Standing motionless with a non-zero command earns well under the tracking maximum (for example under 40%).
+5. Immediate-fall return is lower than stable-standing return.
+6. Every positive term stays within \[0, 1\], every penalty is finite, no NaN.
+7. Rewards are invariant to world yaw rotation and xy translation.
+
+## 8. Resets, terminations, curriculum and randomization
+
+**Reset distributions.**
+
+| Phase | Start state |
+| --- | --- |
+| P1a | Neutral pose, pelvis 1 cm above contact, zero velocity, random yaw |
+| P1b | Joint offsets 0.1 rising to 0.3 rad, root tilt 5 to 15 degrees, linear velocity up to 0.3 m/s, angular velocity up to 0.3 rad/s; resample states with penetration or limit violations |
+| P2 and P3 | Mix of neutral and P1b-style starts, plus states sampled from recent stable rollouts |
+| P4b | Sampled settled fallen states (section 7.6) |
+
+Resets use per-env indices only, set root pose and velocity, joint state and PD targets, and clear all per-env buffers. Test that resetting a subset does not disturb the others.
+
+**Terminations (per task, configurable).** Standing and locomotion: tilt above 60 to 70 degrees, pelvis or head below a height threshold, an illegal body in ground contact for more than about 0.1 s, or non-finite state (counted and logged separately as a simulation fault). Fall protection and get-up: only timeout, settle, success or non-finite state.
+
+**Domain randomization** (from P1b, moderate; wider from P3): ground friction 0.5 to 1.25, mass scale 10%, kp and kd 10%, torque cap 10%, action delay 0 to 1 control steps, observation noise as in 5.2. Randomized values go to the critic. Keep a nominal, un-randomized evaluation split.
+
+## 9. Training configuration (RSL-RL PPO starting point)
+
+Key names depend on the installed version; verify against it.
+
+- Actor and critic MLPs `[512, 256, 128]`, ELU, observation normalization on, initial action std about 0.5 to 0.8.
+- PPO: learning rate 1e-3 with adaptive schedule (desired KL 0.01), clip 0.2, gamma 0.99 (0.995 for get-up), lambda 0.95, 5 epochs, 4 minibatches, entropy coefficient 0.005, max gradient norm 1.0.
+- 24 steps per env (32 to 48 for P4), checkpoint every 50 iterations.
+- Each run directory holds: resolved config, contract file, seeds, versions (`genesis-world`, `rsl_rl`, PyTorch, CUDA, GPU), code revision, checkpoints, training metrics, and per-term reward logs.
+- Resume restores model, optimizer, iteration and RNG state. Test save, kill and resume in P0.
+- Warm-start between phases through the stable contract. Reset the action std when the task changes sharply.
+- Genesis GPU simulation may not be bit-reproducible. Seed everything, but compare with statistics across seeds, not single runs.
+
+## 10. Evaluation
+
+- **Protocol:** deterministic policy (mean action), fixed seed ranges, disjoint `val` and `test` sets. Checkpoint selection uses `val` only; reported numbers come from `test`. Paired scenarios: the same starts, commands and push schedules for every checkpoint and every ablation. Evaluation scores are never part of the training reward.
+- **Metrics (as applicable):** survival to time limit and time to fall; tilt and height error; command RMSE and start or stop settling time; centre-of-mass margin to the support polygon; foot slip distance; joint-limit hits; actuator saturation fraction; contacts by body; peak force and integrated impulse (validated); recovery time, step count and recovery type (in place or stepped) by push direction, strength and timing.
+- **Comparisons:** matched training budgets, at least 3 seeds (5 for claims), report mean with spread. Report smoke runs as integration checks only. Inspect representative rollouts, including the worst ones.
+- **Push grid for P3:** 8 directions x 5 impulse levels x timings (standing; walking at stance, swing, and double support) x 20 seeds, in the actor frame.
+
+**Initial gates** (adjust after the first baseline; 1,000 held-out episodes each):
+
+| Phase | Gate |
+| --- | --- |
+| P1a | At least 99% survive 10 s; mean tilt under 5 degrees; saturated fraction under 1% |
+| P1b | At least 98% survive 20 s over start variation; at least 95% recover from 0.3 m/s kicks |
+| P2 | Tracking RMSE under 0.2 m/s on held-out commands; at least 95% of start and stop sequences without falling; no reference phase or assistance |
+| P3, P4 | Report survival, recovery and impact curves; no fixed gate until a baseline exists |
+
+## 11. Implementation sequence
+
+### 1. Inspect assets and establish a humanoid
+
+- [ ] Inspect the GLB hierarchy, bind pose, scale and axes, and the NPZ clip names, shapes, timing and conventions. Document how the assets correspond.
+- [ ] Convert to a Genesis-compatible articulated humanoid (MJCF or URDF generated from the rig) with a mapping to the visual skeleton. Define collision shapes, joint frames and ranges, mass and inertia, neutral pose and motor parameters; validate the approximations.
+- [ ] Verify the installed `genesis-world` and `rsl_rl` APIs and compatible versions: batched build, per-env reset indices, PD gain and force-range setters, contact force getters, external force application, spherical joint support.
+- [ ] Run the contract tests of section 6 plus gravity, ground and self-collision, joint-limit and stable-reset tests. Check that batched envs reset independently.
+
+### 2. Establish training and standing
+
+- [ ] Implement the batched env, the RSL-RL adapter and the train entry point with reproducible config, checkpoint save and resume, and the P0 smoke run.
+- [ ] Freeze contract version 1 (sections 5 and 6) and run the reward sanity tests (7.7).
+- [ ] Profile throughput and memory (4.2), then train P1a, then P1b.
+- [ ] Inspect reward components and behavior, not just total reward. Preserve a reproducible standing baseline before expanding the task.
+
+### 3. Learn coordinated movement
+
+- [ ] Validate any animation reference for joint fit, limits, continuity, timing, root motion, contacts and foot slip. Retarget and regenerate when the rig contract changes; a plausible clip is not a feasible one.
+- [ ] Train P2 command following (and P2T where useful) with the autonomy rules of section 1.
+- [ ] Evaluate balance and support transitions, not pose error alone.
+
+### 4. Disturbance recovery and additional actors
+
+- [ ] Introduce pushes (P3) only after the P1b and P2 gates. Retain quiet and no-push trials.
+- [ ] Fall protection and get-up (P4a, P4b) after validating contact and impulse measurements.
+- [ ] Extract reusable actor and task interfaces and validate them on a second morphology (P5), without assuming an upright biped.
+
+## 12. Risks and open questions
+
+- **Rig mismatch:** joint count N, scale, mass and axes are unknown until the GLB is inspected. All tables here assume a human-scale rig with about 26 DoF.
+- **Joint model:** hinge decomposition versus spherical joints depends on Genesis PD support.
+- **PD stability:** gains, `dt` and distal inertias may need tuning or explicit PD with caution.
+- **Contact measurements:** net contact force samples may miss impacts at 60 Hz control; validate before any protection claim.
+- **Version drift:** Genesis and RSL-RL APIs and observation-group formats change between releases; pin versions per run.
+- **Reward hacking:** the 7.7 tests catch the obvious cases; always watch rollouts as well as curves.
+- **Budget realism:** env-step budgets are planning estimates; revise after measuring throughput and the first baseline.
