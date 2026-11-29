@@ -1,12 +1,12 @@
 # Physical actor training: refined design plan
 
-*Plan only. No training module, validated humanoid or trained policy exists in this workspace yet. Every number below is a starting value to tune and validate, not a measured result. Revised 29 November 2026.*
+*Asset inspection, a provisional humanoid, and a first batched standing environment with a PPO entry point are implemented. Rig calibration and evaluation of a learned standing policy are pending. Numerical settings below are starting values unless identified as measurements.*
 
 ## 1. Goal and scope
 
 Build a Python module that trains physically simulated actors with GPU-batched Genesis World (`genesis-world`), RSL-RL (`rsl_rl`) and PyTorch. The first actor is a humanoid that should eventually stand, move on command, recover from disturbances, protect itself during falls and get up. Following an animation is an optional task and control mode. Other actors are added through their own rig and task configuration; a general morphology framework is not a prerequisite for the humanoid.
 
-The starting assets are `dummy_rigged.glb` and `dummy_animations.npz`. Their skeleton, coordinate conventions and animation contents are not yet inspected. A visual rig is not a physical model: collision geometry, joint axes and limits, mass properties and actuators must be authored or derived, then validated.
+The starting assets are `dummy_rigged.glb` and `dummy_animations.npz`. Initial inspection and remaining uncertainties are documented in [the humanoid asset notes](physical_actors/actors/humanoid/README.md). A visual rig is not a physical model: collision geometry, joint axes and limits, mass properties and actuators must be authored or derived, then validated.
 
 **Hard rules.** The root is free and every joint is driven by physically applied motors; nothing moves the actor kinematically during a rollout. Autonomous evaluation uses no reference phase, scripted steps, root assistance or advance knowledge of disturbances.
 
@@ -291,6 +291,7 @@ Key names depend on the installed version; verify against it.
 
 ### 1. Inspect assets and establish a humanoid
 
+- Initial implementation: the [humanoid package](physical_actors/actors/humanoid/README.md) inspects the assets and exports a provisional 13-body, 26-hinge MJCF with motor metadata. A short two-environment CPU integration probe loads the model and exercises motor control and subset reset. A separate zero-gravity joint-response probe found all 52 directions moved as commanded, but up to about 44% sampled overshoot; doubling damping reduced overshoot while increasing settling times. An initial pelvis/forearm neutral-overlap warning disappeared after increasing shoulder spacing; geometry, self-collision across joint ranges, visual alignment, anatomical joint signs and motor tuning remain unvalidated.
 - [ ] Inspect the GLB hierarchy, bind pose, scale and axes, and the NPZ clip names, shapes, timing and conventions. Document how the assets correspond.
 - [ ] Convert to a Genesis-compatible articulated humanoid (MJCF or URDF generated from the rig) with a mapping to the visual skeleton. Define collision shapes, joint frames and ranges, mass and inertia, neutral pose and motor parameters; validate the approximations.
 - [ ] Verify the installed `genesis-world` and `rsl_rl` APIs and compatible versions: batched build, per-env reset indices, PD gain and force-range setters, contact force getters, external force application, spherical joint support.
@@ -298,7 +299,7 @@ Key names depend on the installed version; verify against it.
 
 ### 2. Establish training and standing
 
-- [ ] Implement the batched env, the RSL-RL adapter and the train entry point with reproducible config, checkpoint save and resume, and the P0 smoke run.
+- [x] Bring up the nominal batched standing env, RSL-RL PPO entry point, run metadata, checkpoint save and resume, and a short integration smoke. See the [standing run instructions](physical_actors/actors/humanoid/README.md#standing-training).
 - [ ] Freeze contract version 1 (sections 5 and 6) and run the reward sanity tests (7.7).
 - [ ] Profile throughput and memory (4.2), then train P1a, then P1b.
 - [ ] Inspect reward components and behavior, not just total reward. Preserve a reproducible standing baseline before expanding the task.

@@ -1,0 +1,24 @@
+# python
+**/__pycache__
+*.pyc
+
+# mypy
+*.pyd
+.mypy_cache/
+
+# nuitka & mypyc
+build/*
+*/build/*
+
+# blender
+*.blend1
+*.egg-info/
+
+# sublime
+project.sublime-workspace
+
+# benchmark result data
+scenes/benchmarks/results/*
+
+# bash helpers
+*.sh
