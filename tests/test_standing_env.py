@@ -1,9 +1,10 @@
+import json
 import math
 import os
 
 import pytest
 
-from physical_actors.tasks.standing import REWARD_WEIGHTS, StandingConfig, standing_terms
+from physical_actors.tasks.standing import REWARD_WEIGHTS, PushSchedule, StandingConfig, standing_terms
 
 
 def test_standing_rewards_favor_supported_upright_pose():
@@ -49,6 +50,93 @@ def genesis_cpu(monkeypatch, tmp_path):
         yield
     finally:
         gs.destroy()
+
+
+def test_pushes_use_realized_masses_and_reset_only_selected_slots(genesis_cpu, monkeypatch):
+    import torch
+
+    from physical_actors.envs import standing
+
+    cfg = StandingConfig(num_envs=4, perturbed_starts=True, domain_randomization=True, episode_seconds=2,
+                         push_schedule=PushSchedule((0.05, 0.05), (0.2, 0.2), 0.0))
+    env = standing.StandingEnv(cfg, pose_bank_seed=12)
+    assert env.contract["task"]["push_schedule"]["impulse_per_mass_mps"] == (0.2, 0.2)
+    root_speed = env.robot.get_dofs_velocity(env.root_dofs).reshape(4, 2, 3).norm(dim=2)
+    assert (root_speed > 0).all()
+    assert env.next_push_step.tolist() == [3] * 4
+    calls = []
+    apply = standing.apply_link_forces
+
+    def capture(robot, forces, ids):
+        calls.append((forces.clone(), ids.clone()))
+        apply(robot, forces, ids)
+
+    monkeypatch.setattr(standing, "apply_link_forces", capture)
+    env.episode_length_buf[:] = torch.tensor([3, 0, 3, 0], device=env.device)
+    realized_mass = env.robot.get_links_mass().reshape(env.num_envs, env.n_links)
+    expected_impulse = env.push_impulse_per_mass[[0, 2]] * realized_mass[[0, 2]].sum(dim=1, keepdim=True)
+    env.step(torch.zeros_like(env.previous_action))
+    assert len(calls) == 1
+    assert calls[0][1].tolist() == [0, 2]
+    torch.testing.assert_close(calls[0][0].sum(dim=1) * cfg.physics_dt, expected_impulse)
+    assert env.next_push_step.tolist() == [-1, 3, -1, 3]
+    assert env.pushes_applied == 2
+    retained = env.push_impulse_per_mass[1:].clone()
+    env._reset(torch.tensor([0], device=env.device))
+    assert env.next_push_step.tolist() == [3, 3, -1, 3]
+    torch.testing.assert_close(env.push_impulse_per_mass[1:], retained, rtol=0, atol=0)
+
+
+def test_push_schedule_requires_post_push_time():
+    with pytest.raises(ValueError, match="full recovery window"):
+        PushSchedule(time_s=(1, 2)).control_steps(0.1, 29)
+
+
+def test_push_schedule_contains_only_control_boundaries_inside_its_window():
+    dt = 1 / 60
+    with pytest.raises(ValueError, match="contain a control boundary"):
+        PushSchedule(time_s=(3.001, 3.010)).control_steps(dt, 300)
+    assert PushSchedule(time_s=(3.001, 3.040)).control_steps(dt, 242) == (181, 182)
+    assert PushSchedule(time_s=(3.0, 3.0)).control_steps(dt, 240) == (180, 180)
+    for step in (123, 125):
+        boundary = step * dt
+        assert PushSchedule(time_s=(boundary, boundary)).control_steps(dt, 240) == (step, step)
+
+
+def test_nominal_push_training_resumes_schedule_and_reports_deliveries(monkeypatch, tmp_path):
+    pytest.importorskip("genesis")
+    pytest.importorskip("rsl_rl")
+    torch = pytest.importorskip("torch")
+    for variable, directory in (("NUMBA_CACHE_DIR", "numba"), ("QD_OFFLINE_CACHE_FILE_PATH", "qd")):
+        if variable not in os.environ:
+            monkeypatch.setenv(variable, str(tmp_path / directory))
+
+    from physical_actors.envs.standing import StandingEnv
+    from physical_actors.train.standing import train
+
+    rng_at_schedule = []
+    schedule_pushes = StandingEnv._schedule_pushes
+
+    def capture(env, ids):
+        rng_at_schedule.append(env.push_rng.get_state())
+        schedule_pushes(env, ids)
+
+    monkeypatch.setattr(StandingEnv, "_schedule_pushes", capture)
+    cfg = StandingConfig(num_envs=2, episode_seconds=2,
+                         push_schedule=PushSchedule((0.05, 0.1), (0.1, 0.2), 0.0))
+    options = dict(env_cfg=cfg, backend="cpu", iterations=1, steps=8)
+    fresh = train(tmp_path / "fresh", seed=12, **options)
+    fresh_rng = rng_at_schedule[0]
+    saved_rng = torch.load(fresh, weights_only=True, map_location="cpu")["rng"]["push"]
+    rng_at_schedule.clear()
+    resumed = train(tmp_path / "resumed", resume=fresh, **options)
+    assert rng_at_schedule[0].equal(fresh_rng)
+    assert rng_at_schedule[1].equal(saved_rng)
+    for checkpoint in (fresh, resumed):
+        outcome = json.loads((checkpoint.parent / "outcome.json").read_text(encoding="utf-8"))
+        assert outcome["final_checkpoint"] == checkpoint.name
+        assert outcome["pushes_applied"] == 2
+        assert outcome["completed_env_steps"] == 16
 
 
 def test_sustained_settling_bonus_ramps_and_subset_reset_clears_it(genesis_cpu, monkeypatch):

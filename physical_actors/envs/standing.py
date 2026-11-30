@@ -14,6 +14,7 @@ from tensordict import TensorDict
 import torch
 
 from physical_actors.actors.humanoid.rig import write_rig
+from physical_actors.envs.disturbance import apply_link_forces
 from physical_actors.tasks.standing import (
     DOMAIN_RANGES, FOOT_CONTACT_FLIP_PROBABILITY, OBSERVATION_NOISE, REWARD_WEIGHTS,
     LEGACY_SETTLING_RAMP,
@@ -25,7 +26,7 @@ class StandingEnv(VecEnv):
     """Flat-ground task. Genesis must be initialized before construction."""
 
     def __init__(self, cfg: StandingConfig, *, initial_yaw=None, start_stage=0, pose_bank_seed=None,
-                 trial_seeds=None, trial_count=None):
+                 trial_seeds=None, trial_count=None, viewer_options=None, observation_noise_trial=None):
         if min(cfg.num_envs, cfg.decimation) < 1 or any(
             not isfinite(value) or value <= 0
             for value in (cfg.physics_dt, cfg.episode_seconds, cfg.illegal_contact_seconds)
@@ -49,10 +50,19 @@ class StandingEnv(VecEnv):
         self.num_envs = cfg.num_envs
         self.dt = cfg.physics_dt * cfg.decimation
         self.max_episode_length = ceil(cfg.episode_seconds / self.dt)
+        self.push_rng = None
+        if cfg.push_schedule is not None:
+            self.push_steps = cfg.push_schedule.control_steps(self.dt, self.max_episode_length)
+            seed = torch.initial_seed() if pose_bank_seed is None else pose_bank_seed
+            self.push_rng = torch.Generator(device=self.device).manual_seed(Random(f"push:{seed}").getrandbits(63))
+            self.next_push_step = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
+            self.push_impulse_per_mass = torch.zeros((self.num_envs, 3), device=self.device)
+            self.pushes_applied = 0
         self.illegal_contact_steps = ceil(cfg.illegal_contact_seconds / self.dt)
         sim = gs.options.SimOptions(dt=cfg.physics_dt)
         self.scene = gs.Scene(
-            sim_options=sim, show_viewer=False,
+            sim_options=sim, show_viewer=viewer_options is not None, viewer_options=viewer_options,
+            vis_options=gs.options.VisOptions(debug=True) if viewer_options is not None else None,
             rigid_options=gs.options.RigidOptions(
                 enable_self_collision=True, batch_dofs_info=cfg.domain_randomization,
                 batch_links_info=cfg.domain_randomization,
@@ -95,7 +105,8 @@ class StandingEnv(VecEnv):
             raise ValueError("joint limit margin must leave every neutral target reachable")
         action = {"mode": "offset_from_neutral", "clip": 1.0, "margin_rad": cfg.action_margin_rad}
         task = asdict(cfg)
-        for option in ("perturbed_starts", "observation_noise", "domain_randomization", "nominal_start_fraction"):
+        for option in ("perturbed_starts", "observation_noise", "domain_randomization", "nominal_start_fraction",
+                       "push_schedule"):
             if not task[option]:
                 del task[option]
         self.reward_weights = dict(REWARD_WEIGHTS)
@@ -158,12 +169,13 @@ class StandingEnv(VecEnv):
         self.gravity_dir = torch.tensor([0., 0., -1.], device=self.device)
         self.noise_rng = None
         self.noise_batch_size = self.num_envs
+        self.noise_rows = slice(self.num_envs)
         if trial_seeds is not None:
             if len(trial_seeds) != self.num_envs or trial_count is None or trial_count < self.num_envs:
                 raise ValueError("evaluation requires one trial seed per environment and a fixed split size")
             self.noise_batch_size = trial_count
             if cfg.observation_noise:
-                self.noise_rng = torch.Generator(device=self.device).manual_seed(trial_seeds[0] + 1)
+                self.noise_rng = torch.Generator(device=self.device)
         self.contract = {
             "contract_version": 1, "actor": "humanoid_v0", "mjcf_sha256": rig_hash,
             "frame": metadata["frame"], "physics_dt": cfg.physics_dt,
@@ -230,14 +242,30 @@ class StandingEnv(VecEnv):
             ]
         if cfg.perturbed_starts or cfg.observation_noise or cfg.domain_randomization:
             self.contract["contract_version"] = 2
-        self.reset_all(yaw=initial_yaw, trial_seeds=trial_seeds)
+        self.reset_all(yaw=initial_yaw, trial_seeds=trial_seeds, observation_noise_trial=observation_noise_trial)
 
-    def reset_all(self, *, yaw=None, trial_seeds=None):
+    def reset_all(self, *, yaw=None, trial_seeds=None, observation_noise_trial=None):
+        if self.noise_rng is not None and trial_seeds is not None:
+            first_seed, row = (trial_seeds[0], 0) if observation_noise_trial is None else observation_noise_trial
+            if not 0 <= row <= self.noise_batch_size - self.num_envs:
+                raise ValueError("observation noise rows must fit in the evaluation split")
+            self.noise_rng.manual_seed(first_seed + 1)
+            self.noise_rows = slice(row, row + self.num_envs)
         self._reset(torch.arange(self.num_envs, device=self.device), yaw=yaw, trial_seeds=trial_seeds)
         self.observations = self._with_observation_noise(self._observations(
             torch.zeros((self.num_envs, self.n_links, 3), device=self.device),
             torch.zeros((self.num_envs, self.n_links), dtype=torch.bool, device=self.device),
         ))
+
+    def restart_trial(self, seed, yaw, *, observation_noise_trial=None):
+        """Rewind the single-environment simulator and prepare the selected evaluation start."""
+        if self.num_envs != 1:
+            raise ValueError("trial restart requires one environment")
+        self.scene.reset()
+        if self.cfg.perturbed_starts:
+            self.reset_poses[self.start_stage] = self._build_trial_poses([seed], self.start_stage)
+        self.reset_all(yaw=self.reset_qpos.new_tensor([yaw]), trial_seeds=[seed],
+                       observation_noise_trial=observation_noise_trial)
 
     def _build_reset_poses(self, seed):
         """Screen poses before rollouts so collision detection never touches live neighbors."""
@@ -369,6 +397,32 @@ class StandingEnv(VecEnv):
         self.previous_action[ids] = 0
         self.episode_return[ids] = 0
         self.term_sums[ids] = 0
+        if self.push_rng is not None:
+            self._schedule_pushes(ids)
+
+    def _schedule_pushes(self, ids):
+        schedule = self.cfg.push_schedule
+        draws = torch.rand((ids.numel(), 3), device=self.device, generator=self.push_rng)
+        first, last = self.push_steps
+        steps = torch.randint(first, last + 1, (ids.numel(),), device=self.device, generator=self.push_rng)
+        self.next_push_step[ids] = torch.where(draws[:, 0] >= schedule.push_free_fraction, steps, -1)
+        heading = draws[:, 1] * (2 * pi)
+        low, high = schedule.impulse_per_mass_mps
+        strength = low + (high - low) * draws[:, 2]
+        self.push_impulse_per_mass[ids, :2] = torch.stack((heading.cos(), heading.sin()), dim=1) * strength[:, None]
+
+    def _apply_scheduled_pushes(self, invalid_action):
+        due = self.episode_length_buf == self.next_push_step
+        ids = (due & ~invalid_action).nonzero(as_tuple=True)[0]
+        if ids.numel():
+            # Use realized link masses so the requested impulse per mass holds under randomization.
+            mass = self.robot.get_links_mass().reshape(-1, self.n_links, 1)
+            if mass.shape[0] != 1:
+                mass = mass[ids]
+            forces = self.push_impulse_per_mass[ids, None] * mass / self.cfg.physics_dt
+            apply_link_forces(self.robot, forces, ids)
+            self.pushes_applied += ids.numel()
+        self.next_push_step.masked_fill_(due, -1)
 
     def _ground_forces(self):
         contacts = self.robot.get_contacts(with_entity=self.ground, is_padded=True)
@@ -411,10 +465,10 @@ class StandingEnv(VecEnv):
             actor = obs["actor"]
             # Draw a full split during evaluation so shorter prefixes see the same noise.
             noise = torch.rand((self.noise_batch_size, actor.shape[1]), device=self.device, generator=self.noise_rng)
-            actor += (noise[:self.num_envs] * 2 - 1) * self.noise_scale
+            actor += (noise[self.noise_rows] * 2 - 1) * self.noise_scale
             flags = actor[:, -len(self.feet):]
             flips = torch.rand((self.noise_batch_size, len(self.feet)), device=self.device, generator=self.noise_rng)
-            flips = flips[:self.num_envs] < FOOT_CONTACT_FLIP_PROBABILITY
+            flips = flips[self.noise_rows] < FOOT_CONTACT_FLIP_PROBABILITY
             flags.copy_(torch.where(flips, 1 - flags, flags))
         return obs
 
@@ -426,7 +480,7 @@ class StandingEnv(VecEnv):
         margin = self.cfg.action_margin_rad
         return (self.neutral + clipped_actions * scale).clamp(self.low + margin, self.high - margin)
 
-    def step(self, actions, *, collect_metrics=False, collect_trace=False):
+    def step(self, actions, *, collect_metrics=False, collect_trace=False, auto_reset=True, update_visualizer=True):
         cfg = self.cfg
         if actions.shape != self.previous_action.shape:
             raise ValueError(f"expected actions with shape {tuple(self.previous_action.shape)}")
@@ -442,8 +496,10 @@ class StandingEnv(VecEnv):
         torque_fraction = torch.zeros_like(actions)
         if collect_metrics:
             saturated_samples = torch.zeros_like(self.episode_length_buf)
+        if self.push_rng is not None:
+            self._apply_scheduled_pushes(invalid_action)
         for _ in range(cfg.decimation):
-            self.scene.step()
+            self.scene.step(update_visualizer=update_visualizer)
             sample = self._ground_forces()
             forces += sample
             contact |= sample[..., 2] > cfg.contact_threshold_n
@@ -545,9 +601,10 @@ class StandingEnv(VecEnv):
             log["/episode/return"] = self.episode_return[ids].mean()
             log.update({f"/episode_reward/{name}": self.term_sums[ids, index].mean()
                         for index, name in enumerate(weighted)})
-            self._reset(ids)
-            forces[ids] = 0
-            contact[ids] = False
-            obs = self._observations(forces, contact)
+            if auto_reset:
+                self._reset(ids)
+                forces[ids] = 0
+                contact[ids] = False
+                obs = self._observations(forces, contact)
         self.observations = self._with_observation_noise(obs)
         return self.observations, rewards, done, extras

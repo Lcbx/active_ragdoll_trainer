@@ -8,7 +8,7 @@ import pytest
 
 from physical_actors.eval.standing import METRICS, TRACE_COLUMNS, _rollout, _sampled_policy, check_contract, scenarios
 from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP
-from physical_actors.train.standing import _rescale_action_std, _resolve_seed
+from physical_actors.train.standing import _rescale_action_std, _resolve_seed, _resume_contract_hashes
 
 
 def test_validation_and_test_use_fixed_disjoint_scenarios():
@@ -93,6 +93,19 @@ def test_evaluation_can_change_batch_size_and_duration_but_not_joint_order():
         check_contract(current, recorded)
 
 
+def test_push_schedule_is_part_of_resume_but_evaluation_controls_pushes():
+    current = {"task": {"num_envs": 64, "episode_seconds": 20}}
+    recorded = {"task": {**current["task"], "push_schedule": {"time_s": [3.0, 8.0]}}}
+    check_contract(current, recorded)
+    assert _resume_contract_hashes(current, add_settling_reward=False).isdisjoint(
+        _resume_contract_hashes(recorded, add_settling_reward=False)
+    )
+    saved = {"identity": {"push_seed": 29}}
+    assert _resolve_seed(None, False, None, saved, pushed=True) == 29
+    with pytest.raises(ValueError, match="original run seed"):
+        _resolve_seed(0, False, None, saved, pushed=True)
+
+
 def test_scenario_override_preserves_actor_action_contract():
     nominal = {"contract_version": 1, "task": {"num_envs": 64, "episode_seconds": 20},
                "obs_critic_extra": [], "noise": False, "action": {"mode": "symmetric"}}
@@ -161,7 +174,8 @@ def test_rollout_excludes_steps_after_first_termination(monkeypatch, tmp_path, k
         assert not survived["recovered"]
 
 
-def test_kick_settling_tracks_only_consecutive_post_kick_samples(monkeypatch, tmp_path):
+@pytest.mark.parametrize("final_contact", [True, False])
+def test_kick_settling_tracks_only_consecutive_post_kick_samples(monkeypatch, tmp_path, final_contact):
     import physical_actors.eval.standing as evaluation
 
     torch = pytest.importorskip("torch")
@@ -184,8 +198,9 @@ def test_kick_settling_tracks_only_consecutive_post_kick_samples(monkeypatch, tm
         def get_observations(self):
             return None
 
-        def step(self, _actions, *, collect_metrics):
+        def step(self, _actions, *, collect_metrics, collect_trace):
             assert collect_metrics
+            assert collect_trace
             self.step_index += 1
             timeout = torch.full((3,), self.step_index == 8)
             done = timeout | torch.tensor([False, self.step_index == 4, False])
@@ -195,12 +210,17 @@ def test_kick_settling_tracks_only_consecutive_post_kick_samples(monkeypatch, tm
                           pelvis_xy_m=torch.zeros((3, 2)),
                           tilt_deg=torch.tensor([0., 0., 5. if self.step_index >= 3 else 0.]),
                           pelvis_horizontal_speed_mps=torch.tensor([0.1 if self.step_index == 3 else 0., 0., 0.]))
-            return None, None, done, {"time_outs": timeout, "standing_metrics": sample}
+            trace = {"left_foot_contact": torch.tensor([self.step_index != 7 or final_contact, True, True]),
+                     "right_foot_contact": torch.zeros(3, dtype=torch.bool)}
+            return None, None, done, {"time_outs": timeout, "standing_metrics": sample, "standing_trace": trace}
 
-    sustained, fell, never = _rollout(StubEnv(), None, scenarios("val", 3), kick=True, track_settling=True)
+    sustained, fell, never = _rollout(StubEnv(), None, scenarios("val", 3), kick=True, track_settling=True,
+                                      track_support=True)
     assert sustained["first_settled_seconds_after_kick"] == 2.0
     assert sustained["longest_quiet_streak_seconds"] == sustained["final_quiet_streak_seconds"] == 2.5
     assert sustained["recovered"]
+    assert sustained["supported_recovery"] is final_contact
+    assert not fell["supported_recovery"] and not never["supported_recovery"]
     assert fell["first_settled_seconds_after_kick"] == fell["longest_quiet_streak_seconds"] == 1.0
     assert fell["final_quiet_streak_seconds"] == 0.0
     assert never["first_settled_seconds_after_kick"] is None

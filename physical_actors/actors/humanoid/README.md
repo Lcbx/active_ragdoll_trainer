@@ -967,6 +967,244 @@ actions. A separate one-update CUDA resume verified the mixed reset
 sampler's checkpoint state. The checkpoints, reports and verified
 pairings are in `build/p1b/nominal-reset-pilot/`.
 
+#### Nominal-reset curriculum transition
+
+Both branches resumed their seed 0 `model_49.pt` checkpoints on CUDA with the
+same PPO settings and reset proportions as in the pilot. At 153 cumulative
+updates (`model_152.pt`, 30,081,024 environment steps), new varied resets
+advanced from 0.1 rad joint offsets and 5° root tilt to 0.2 rad and 10°.
+`model_202.pt` followed 50 updates later at 39,911,424 cumulative steps.
+
+| Branch | P1b updates | Hardest-stage varied survival | Kick survival | Kick recovery |
+| --- | ---: | ---: | ---: | ---: |
+| P1a parent | 0 | 19.1% | 81.7% | 81.7% |
+| Varied only | 50 | 0.0% | 8.5% | 8.5% |
+| 25% nominal | 50 | 8.3% | 58.1% | 58.1% |
+| Varied only | 153 | 1.7% | 1.9% | 1.9% |
+| 25% nominal | 153 | 28.4% | 88.6% | 0.1% |
+| Varied only | 203 | 35.3% | 60.3% | 0.3% |
+| 25% nominal | 203 | 49.2% | 99.5% | 0.1% |
+
+Each cell uses 1,000 paired 20-second validation trials. Seeds, initial states,
+domain draws and kick directions matched across the relevant runs. At 203
+updates, mixing nominal starts gained 201 varied survivors and lost 62 against
+the varied-only branch. For kicks it gained 396 survivors and lost four.
+All unrecovered kick survivors at that checkpoint exceeded the 0.1 m/s pelvis
+speed limit in the final second (600 varied-only, 994 mixed). Mixed kick recovery
+had already dropped to one trial by the last checkpoint trained in the easier
+reset stage. This is a single-seed continuation and leaves both P1b gates
+unmet. The eight new reports recorded zero simulator faults and invalid actions.
+
+Checkpoints, logs, reports and the paired counts in `comparison.json` are under
+`build/p1b/nominal-reset-transition/`.
+
+#### Settling bonus with 25% nominal resets
+
+Both branches resumed the mixed `model_202.pt` checkpoint for 50 updates
+(9,830,400 additional environment steps) using the same PPO state, 25% nominal
+resets and curriculum stage. The treatment added the existing sustained settling
+bonus at weight 0.5. Both `model_252.pt` checkpoints were evaluated with mean
+actions on the same 1,000 validation trials per scenario for 20 seconds.
+
+| Branch | Hardest-stage varied survival | Kick survival | Kick recovery | Median longest quiet streak |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed starting checkpoint | 49.2% | 99.5% | 0.1% | 0.35 s |
+| Original reward | 51.0% | 98.8% | 4.4% | 1.40 s |
+| Sustained settling bonus | 38.9% | 82.6% | 19.9% | 2.28 s |
+
+Relative to the original reward, the bonus gained 195 kick recoveries and lost
+40 on paired trials. It gained 36 varied survivors and lost 157, and it gained
+seven kick survivors and lost 169. The median quiet streak is over all kick
+trials. The sustained branch logged a zero fraction of actors in a full quiet
+window in all 50 training updates. This single-seed pilot improved recovery at
+the cost of survival in both scenarios and left both P1b gates unmet. All four
+new evaluations recorded zero simulator faults and invalid actions.
+
+Checkpoints, training logs, validation reports and verified paired counts are
+under `build/p1b/nominal-reset-settling-pilot/`.
+
+#### Action-noise sweep on the mixed checkpoint
+
+The frozen 39.9M-step mixed `model_202.pt` ran on 1,000 paired 20-second
+validation trials per scenario. The sampled conditions shared action-sample
+seed 31001 and used the full, half or quarter saved Gaussian standard
+deviation. The mean-action kick result comes from the curriculum transition
+evaluation, and the mean-action varied replay reproduced all 1,000 outcomes.
+
+| Saved action std used | Varied survivors | Varied supported quiet second | Kick survivors | Quiet second after kick | Kick recoveries |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0% (mean actions) | 492 | 0 | 995 | 17 | 1 |
+| 100% | 293 | 0 | 913 | 0 | 0 |
+| 50% | 444 | 0 | 994 | 0 | 0 |
+| 25% | 481 | 0 | 998 | 0 | 0 |
+
+Quarter noise gained 201 varied survivors and lost 13 relative to full noise.
+For kicks it gained 87 survivors and lost two. The longest quiet streak in any
+sampled kick trial was 0.28 s, at quarter noise. On the hardest varied starts,
+the longest supported quiet streak even with mean actions was 0.22 s. Reducing
+noise improved survival, but the absence of full quiet windows under sampled
+actions left the criterion for launching another matched reward pilot unmet.
+This frozen-policy sweep used one action-sample seed and held-out scenarios.
+Quiet-window frequency in the training reset mixture remains unmeasured by
+this sweep.
+
+The reports, varied traces and verified paired counts are in
+`build/p1b/nominal-reset-noise-sweep/`. All seven new replays recorded zero
+simulator faults and invalid actions.
+
+#### Quiet stance on stage-1 training starts
+
+Six frozen-policy replays compared the P1a warm start and the 39.9M-step mixed
+P1b checkpoint at three action-noise settings. Each replay used the same batch
+of 8,192 training starts and a 20-second horizon. The batch drew 2,048
+nominal and 6,144 varied starts from the mixed curriculum (pose-bank seed 0,
+reset seed 12001). The varied bounds were 0.2 rad of joint offset and 10 degrees
+of root tilt. Observation noise and domain randomization applied to both groups.
+Replays scored the first episode in each slot. Initial poses, velocities and
+domain parameters matched exactly, and initial actor observations differed by
+at most 1.2e-7. Sampled runs shared action seed 31001 and scaled each policy's
+own saved standard deviation (mean 0.629 for P1a and 0.832 for mixed P1b).
+
+| Policy | Saved action std used | Nominal survival | Varied survival | Nominal starts with a quiet 0.25 s | Varied starts with a quiet 0.25 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| P1a | 0% | 96.9% | 36.9% | 9 | 8 |
+| P1a | 100% | 56.1% | 16.7% | 0 | 0 |
+| P1a | 25% | 96.6% | 36.4% | 1 | 4 |
+| Mixed P1b | 0% | 99.9% | 74.5% | 1 | 5 |
+| Mixed P1b | 100% | 92.0% | 50.5% | 0 | 0 |
+| Mixed P1b | 25% | 99.8% | 73.2% | 0 | 0 |
+
+Quiet stance uses the training gate at each control step. It requires a
+horizontal pelvis speed below 0.1 m/s, torso tilt below 5 degrees and at least
+one foot in contact. Neither policy reached 0.5 or 1 second in any condition.
+Pelvis speed crossed the cutoff in at least 99.67% of streak breaks in every
+group and condition, counting breaks with multiple causes. With mean actions,
+P1a passed the gate on 32.4% of nominal and 28.3% of varied frames. Mixed P1b
+passed on 12.7% and 12.0% respectively. The mixed policy's quarter-noise run
+gained 1,495 varied survivors and lost 99 versus full noise on paired starts,
+with zero quiet quarter-seconds at either scale.
+
+The replay found little support for a quarter-second ramp on these starts.
+It used one reset draw and one action-sampling seed. No new training was run.
+All six runs recorded zero simulator faults and invalid actions. The replay,
+per-trial arrays, report and verified pair counts are under
+`build/p1b/stage-one-quiet/`.
+
+#### Observation noise and domain randomization on nominal starts
+
+The P1a warm start and the 39.9M-step mixed P1b checkpoint each ran four
+20-second CUDA replays with mean actions and no kicks. Each run reused the
+2,048 nominal poses and yaw angles from the stage-1 replay. Initial poses and
+zero DOF velocities matched exactly across the ablation conditions. The
+randomized conditions shared fresh per-trial domain draws, and the noisy
+conditions shared the observation-noise stream. Trial seeds start at 22001.
+
+| Condition | P1a survivors | P1a quiet any / final second | Mixed P1b survivors | Mixed P1b quiet any / final second |
+| --- | ---: | ---: | ---: | ---: |
+| Clean | 2,048 | 2,048 / 2,048 | 2,048 | 36 / 0 |
+| Observation noise only | 2,046 | 0 / 0 | 2,048 | 0 / 0 |
+| Domain randomization only | 2,047 | 2,047 / 2,047 | 2,048 | 51 / 3 |
+| Both | 1,977 | 0 / 0 | 2,048 | 0 / 0 |
+
+Observation noise alone removed the P1a quiet stance on these starts.
+Among P1a survivors with noisy observations and otherwise clean dynamics,
+horizontal pelvis speed exceeded the 0.1 m/s cutoff on 58.0% of final-second
+frames. A foot remained in contact on every frame, and tilt exceeded the
+5-degree cutoff on 0.02% of frames. The mixed policy exceeded the speed
+cutoff on 79.4% of clean final-second frames, despite foot contact on more than
+99.99% of frames. Its failure to settle at the end therefore persists under
+clean conditions.
+
+This ablation covers one nominal-start batch and freezes both actors. It
+measures the immediate effects of the two training conditions during replay.
+All eight replays recorded zero simulator faults and invalid actions. Reports,
+matched starts, and pelvis-speed, tilt and support traces are available in
+`build/p1b/nominal-quiet-ablation/`.
+
+#### Observation noise dose sweep on P1a
+
+The frozen seed 0 P1a checkpoint (`model_149.pt`) ran with deterministic
+mean actions for 20 s on 1,000 paired nominal trials and 1,000 paired kick
+trials per condition. The standard validation seeds, yaw angles, initial
+poses and velocities, and kick headings matched across replays. Dynamics
+randomization was off. The dose scaled both the uniform noise half-widths
+and the contact-flag flip probability. Each replay reused the same observation
+noise stream so doses shared the underlying draws.
+
+| Observation noise | Nominal survivors | Nominal final quiet second | Kick survivors | Kick recoveries | Median longest quiet streak after kick |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 1,000 | 1,000 | 817 | 817 | 16.73 s |
+| 25% | 1,000 | 619 | 824 | 487 | 4.36 s |
+| 50% | 1,000 | 0 | 817 | 0 | 0.38 s |
+| 100% | 1,000 | 0 | 791 | 0 | 0.12 s |
+
+Nominal quiet stance requires support, pelvis speed below 0.1 m/s, and
+torso tilt below 5 degrees. Kick recovery uses the standard survival and
+final-second speed and tilt thresholds. At quarter dose every nominal trial
+held a quiet second at some point. At half dose only one did. Among surviving
+kick trials, the median peak pelvis speed during the final second rose from
+0.096 m/s at quarter dose to 0.194 m/s at half dose and 0.350 m/s at full dose.
+
+| Single observation channel at full dose | Nominal final quiet second | Kick survivors | Kick recoveries |
+| --- | ---: | ---: | ---: |
+| Root angular velocity | 754 | 828 | 618 |
+| Gravity direction | 0 | 822 | 0 |
+| Root linear velocity | 1 | 829 | 0 |
+| Joint position | 1,000 | 824 | 824 |
+| Joint velocity | 0 | 799 | 0 |
+| Foot contact | 999 | 819 | 818 |
+
+All isolated-channel nominal trials survived. Gravity direction, root
+linear velocity, and joint velocity each eliminated kick recovery at full
+dose. Calibrating those channels at low doses is a more targeted next
+experiment than increasing all noise channels on the same schedule. These
+results measure immediate sensitivity in one frozen policy. Adaptation
+during training remains untested. All 20 CUDA replays recorded zero
+simulator faults and invalid actions. The harness, per-trial reports,
+verified pairing, and summary are in `build/p1b/observation-noise-dose/`.
+
+#### Observation noise profile calibration
+
+The calibration reused the dose sweep's 1,000 nominal starts and 1,000
+standard kicks, 20 s horizon, and observation noise draws. It held mean
+actions and clean dynamics fixed. A profile had to retain a final supported
+quiet second on at least 900 nominal trials and lose at most 50 kick
+recoveries against the same checkpoint's clean baseline. Those screening
+criteria leave the P1b qualification gates in place.
+
+On seed 0, each of the three sensitive channels passed individually at
+both 12.5% and 25% of its original amplitude. All six single-channel
+conditions held a final supported quiet second on all 1,000 nominal trials.
+Kick recovery ranged from 813 to 819, compared with 817 clean.
+
+| Seed 0 profile | Nominal final quiet second | Kick survivors | Kick recoveries | Median longest quiet streak after kick | Median final-second peak speed among kick survivors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clean | 1,000 | 817 | 817 | 16.73 s | 0.00009 m/s |
+| All channels at 25% | 619 | 824 | 487 | 4.36 s | 0.096 m/s |
+| Three sensitive channels at 25% | 748 | 819 | 599 | 5.73 s | 0.091 m/s |
+| Three sensitive channels at 12.5% | 1,000 | 814 | 814 | 16.67 s | 0.045 m/s |
+| 12.5% sensitive channels plus 25% remaining channels | 994 | 823 | 816 | 16.60 s | 0.055 m/s |
+
+The selected profile uses 12.5% for gravity direction, root linear velocity,
+and joint velocity, and 25% for root angular velocity, joint position, and
+the foot-contact flag flip probability. It gained 12 and lost 13 recoveries
+on matched seed 0 kicks relative to clean.
+
+| P1a checkpoint | Nominal survivors, clean → selected | Nominal final quiet second, clean → selected | Kick survivors, clean → selected | Kick recoveries, clean → selected |
+| --- | ---: | ---: | ---: | ---: |
+| Seed 0, `model_149.pt` | 1,000 → 1,000 | 1,000 → 994 | 817 → 823 | 817 → 816 |
+| Seed 1, `model_99.pt` | 1,000 → 976 | 0 → 0 | 439 → 445 | 0 → 0 |
+| Seed 2, `model_99.pt` | 979 → 977 | 0 → 0 | 974 → 955 | 0 → 0 |
+
+The other two checkpoints missed the screen with clean observations too.
+Among nominal survivors, the median final-second peak speed was 0.152 m/s
+clean and 0.164 m/s with the profile on seed 1, and 0.669 and 0.675 m/s on
+seed 2. Both exceeded the 0.1 m/s quiet threshold before noise was added.
+The profile passed on seed 0 only, so the matched ramp pilot did not run.
+All 26 new CUDA replays had zero simulator faults and invalid actions.
+The per-trial reports and verification script are in
+`build/p1b/observation-noise-calibration/`. All runs used the validation split.
+
 #### Original seed 0 validation
 
 The first run used the original varied sampler. Each reported cell uses
@@ -992,3 +1230,194 @@ evaluation after checkpoint selection.
 
 The reports, verified scenario pairings and checkpoints are in
 `build/p1b/seed-0/`. The warm-start comparison reports are in `build/p1b/`.
+
+#### Early push-training pilot
+
+The pilot tested whether practicing mid-episode corrections improves clean
+standing recovery. Both branches resumed the actor, critic, optimizer and
+training RNG from P1a seed 0 `model_149.pt`. Each ran 50 PPO updates with
+8,192 environments and 24 control steps per update, adding 9,830,400 environment
+steps. Both used the original standing reward, 10 s nominal episodes, clean
+observations and fixed dynamics. Both started at one quarter of the saved
+Gaussian standard deviation and continued to learn it.
+
+The push branch used a separate random stream (seed 30001) to assign one kick
+with 75% probability on reset. It sampled a uniform horizontal heading,
+a control step from 3 to 8 s, and an impulse per unit mass from 0.1 to 0.25 m/s.
+Genesis applied the force for one physics step at each link's centre of mass,
+proportional to link mass. The policy received no kick timing or direction
+input. The branch received 12,173 kicks.
+
+Validation used 1,000 paired nominal starts per case, mean actions, and a 20 s
+horizon. The kick cases were 0.2 and 0.4 m/s at 4 s plus the standard 0.3 m/s
+kick at 2 s. Supported recovery requires survival and a full final second with
+at least one supported foot, torso tilt below 5°, and horizontal pelvis speed
+below 0.1 m/s. The step estimate counts a foot contact after at least two
+control samples without contact when the foot has moved at least 5 cm in the
+horizontal plane since its prior contact.
+
+| Validation case | P1a parent | No-push continuation | Push continuation |
+| --- | ---: | ---: | ---: |
+| No kick, quiet in final second | 100.0% | 100.0% | 100.0% |
+| 0.2 m/s, supported recovery | 100.0% | 99.4% | 100.0% |
+| 0.3 m/s, supported recovery | 81.7% | 66.6% | 70.1% |
+| 0.4 m/s, supported recovery | 60.6% | 56.3% | 57.1% |
+
+Every kick trial reached its scheduled disturbance. All survivors satisfied
+the recovery window, with no simulator faults or invalid actions. Against the
+no-push continuation, the push branch gained 41 and lost 6 standard-kick
+recoveries and gained 15 and lost 7 at 0.4 m/s. Backward kicks accounted for 28
+of the 35 net gains at 0.3 m/s. In that direction the parent recovered 94 of
+249, the no-push continuation 7, and the push continuation 35. None recovered
+from the 249 backward kicks at 0.4 m/s.
+
+Among the 660 standard-kick trials recovered by both continuations, the
+median paired changes for the push branch were one control step longer to
+settle, 2 mm more maximum horizontal pelvis displacement, and zero estimated
+steps. Push exposure preserved part of the starting policy's recovery skill
+through continuation. Both branches finished below the parent on the standard
+and strong kicks. This was a single-seed validation pilot with clean
+observations and nominal starts.
+
+The local pilot scripts, checkpoints, and per-trial reports are in
+`build/p3/early-push-pilot/`.
+
+#### Backward-kick recovery boundary
+
+The frozen P1a seed-0 parent (`build/p1a/seed-0/model_149.pt`) was replayed
+on CUDA using mean actions, nominal starts, clean observations, and fixed
+dynamics. Each strength used the same 1,000 validation starts and kick
+headings uniformly distributed within 45 degrees of body backward at reset.
+Initial joint and root positions and velocities matched exactly across cases.
+For cases at the same kick time, the pre-kick configuration, velocities,
+and policy observations also matched exactly. Each trial had a 20-second
+horizon and received a single whole-body impulse.
+
+Supported recovery requires surviving and spending the entire final second
+with at least one foot in contact, pelvis speed below 0.1 m/s horizontally,
+and tilt below 5 degrees. A detected step requires a foot to recontact
+after at least two airborne control samples and move at least 5 cm in the
+horizontal plane from its last planted position. This proxy can count late
+foot movements during a fall and miss smaller support adjustments.
+
+| Impulse per mass (m/s) | Supported recoveries at 4 s | Falls after a detected step |
+| ---: | ---: | ---: |
+| 0.200 | 1,000 / 1,000 | 0 |
+| 0.225 | 1,000 / 1,000 | 0 |
+| 0.250 | 1,000 / 1,000 | 0 |
+| 0.275 | 712 / 1,000 | 191 |
+| 0.300 | 420 / 1,000 | 346 |
+| 0.325 | 252 / 1,000 | 543 |
+| 0.350 | 126 / 1,000 | 563 |
+| 0.375 | 20 / 1,000 | 527 |
+| 0.400 | 0 / 1,000 | 473 |
+
+At two seconds, the same trials recovered 1,000, 417, and 151 times at
+0.250, 0.300, and 0.350 m/s respectively. The recovery boundary was similar
+at the two timings. All 12,000 trials reached their kick and there were
+zero simulator faults or invalid actions.
+
+No recovery at either kick time included a detected step. Among the 580
+falls at 0.30 m/s and four seconds, 346 followed a detected landing and
+234 occurred without one.
+For the falls that followed a landing, the median time from first landing
+to failure was 0.42 s. Within 15 degrees of straight back, recovery dropped
+from 297 of 323 at 0.275 m/s to 78 of 323 at 0.300 m/s, and to zero at
+0.325 m/s. This puts a targeted training pilot near 0.275–0.325 m/s, with
+heading tracked separately. Pair the continuation with a no-push control
+and compare both to the frozen parent. Track whether touchdown slows the
+pelvis and leads to sustained support alongside the recovery rate.
+
+Local scripts and paired per-trial reports are in
+`build/p3/backward-kick-sweep/`.
+
+#### Train recovery from varied starts and pushes
+
+`--p1b` trains from collision-screened poses with varied joint angles and
+root tilt, plus independent linear and angular root velocities up to 0.3 m/s
+and 0.3 rad/s respectively. `--nominal-start-fraction 0.25` preserves
+practice from a neutral pose with zero velocity. `--p3` adds random
+horizontal pushes and can be used with either nominal or varied starts.
+By default, 25% of episodes have no scheduled push. The other episodes have
+one push scheduled between three and eight seconds, delivered if the actor is
+still active at the scheduled time. Genesis applies a mass-proportional
+force to each link at its center of mass over one physics step. The policy
+receives proprioception and contact observations. The push schedule and its
+random generator state are saved for training resume. `--push-time EARLIEST LATEST`
+includes control boundaries within that interval and requires at least one.
+Each P3 run records the count of pushes delivered in `outcome.json`.
+
+The following matched commands train for 4,915,200 environment steps per
+branch. Both warm-start the same actor at a quarter of the saved exploration
+standard deviation and initialize a fresh critic and optimizer. The two
+disable observation noise and dynamics randomization for the pilot, and run
+the first varied reset stage (joint offsets up to 0.1 rad and tilt up to
+5 degrees). The first attempt used the default adaptive PPO settings.
+Both branches fell in every deterministic validation replay, including
+nominal standing. The push branch delivered just 38 pushes over training.
+The commands below use the smaller fixed learning rate from the follow-up.
+
+```powershell
+$common = @('--p1b', '--backend', 'gpu', '--envs', '2048', '--iterations', '100',
+    '--learning-rate', '0.00001', '--schedule', 'fixed',
+    '--no-observation-noise', '--no-domain-randomization', '--nominal-start-fraction', '0.25',
+    '--warm-start', 'build/p1a/seed-0/model_149.pt', '--warm-start-action-std-scale', '0.25')
+python -m physical_actors.train.standing build/recovery-start-pilot/fixed-varied @common
+python -m physical_actors.train.standing build/recovery-start-pilot/fixed-varied-push @common --p3 --push-strength 0.2 0.32
+```
+
+For evaluation, `varied-clean` isolates pose and velocity changes,
+`kick` uses nominal starts with the fixed evaluation kick, and
+`varied-kick` combines the two. `--start-stage` selects the difficulty
+for varied starts. The evaluation uses its own disturbance schedule and
+reports survival and final-second supported recovery separately.
+
+```powershell
+$checkpoint = 'build/recovery-start-pilot/fixed-varied-push/model_99.pt'
+python -m physical_actors.eval.standing --backend gpu --checkpoint $checkpoint --scenario varied-clean --start-stage 0 --episodes 256
+python -m physical_actors.eval.standing --backend gpu --checkpoint $checkpoint --scenario varied-kick --start-stage 0 --track-settling --episodes 256
+```
+
+The fixed-rate follow-up delivered 3,305 training pushes and preserved
+quiet standing. Results below count supported recoveries in 256 paired
+20-second validation episodes per scenario. The kick was 0.30 m/s at two
+seconds, using the same heading for each trial seed across policies.
+
+| Validation scenario | P1a parent | Varied starts | Varied starts and pushes |
+| --- | ---: | ---: | ---: |
+| Nominal, no kick | 256 | 256 | 256 |
+| Mild varied starts, no kick | 190 | 179 | 177 |
+| Hard varied starts, no kick | 69 | 60 | 58 |
+| Nominal with kick | 205 | 183 | 177 |
+| Mild varied starts with kick | 159 | 130 | 135 |
+
+On the combined scenario, push exposure gained 19 and lost 14 recoveries
+relative to the varied-start branch. Both branches finished below the
+parent on each disturbance scenario. The run covered one training seed,
+clean dynamics, and the first reset stage. Checkpoints, logs, paired reports
+and comparison scripts are in `build/recovery-start-pilot/`.
+
+## Live standing scene
+
+Open the native Genesis viewer with the humanoid and floor collision shapes.
+The first command plays the zero-action baseline. The others load a checkpoint
+or the controller and selected trial from a standing evaluation report.
+
+```powershell
+python -m physical_actors.view.scene --scenario nominal
+python -m physical_actors.view.scene --scenario kick --checkpoint build/p1a/seed-0/model_149.pt --seed 1000000
+python -m physical_actors.view.scene --report build/p1b/nominal-reset-pilot/mixed/val-kick.json --seed 1000000
+```
+
+The window starts paused. Use **Space** to play or pause, **.** to advance one
+control interval, **R** to restart the current seed, and **N** for the next
+seed. Drag to orbit and scroll to zoom. The title shows simulated time and the
+outcome. A kick arrow marks where the disturbance was applied and points in
+its direction. After termination the scene holds the final pose. Use
+`--ankle-feedback` for the ankle baseline or `--backend gpu` for GPU physics.
+
+Launching from a report starts a new single-environment rollout on CPU by
+default. Observation noise uses the report row's original split seed and slot,
+including on restart. The outcome can differ from the saved batch, especially
+when using a different backend or when the policy samples actions. To use the
+trained policy, make its checkpoint and adjacent `contract.json` available.

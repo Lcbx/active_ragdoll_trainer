@@ -1,6 +1,7 @@
 """Standing task settings and reward terms."""
 
 from dataclasses import dataclass
+from math import ceil, isfinite
 
 
 # Sustained-settling checkpoints predating these fields used these values.
@@ -9,6 +10,33 @@ LEGACY_SETTLING_RAMP = {
     "settling_tilt_deg": 5.0,
     "settling_window_s": 1.0,
 }
+
+
+@dataclass(frozen=True)
+class PushSchedule:
+    """One horizontal, mass-proportional impulse per selected training episode."""
+
+    time_s: tuple[float, float] = (3.0, 8.0)
+    impulse_per_mass_mps: tuple[float, float] = (0.1, 0.3)
+    push_free_fraction: float = 0.25
+
+    def control_steps(self, dt, horizon):
+        earliest, latest = self.time_s
+        weakest, strongest = self.impulse_per_mass_mps
+        if not (0 < earliest <= latest < float("inf") and 0 < weakest <= strongest < float("inf")
+                and isfinite(self.push_free_fraction) and 0 <= self.push_free_fraction < 1):
+            raise ValueError("pushes require positive ordered times and strengths and a push-free fraction in [0, 1)")
+        # Compare actual control times so a rounded division cannot exclude an exact boundary.
+        first, last = round(earliest / dt), round(latest / dt)
+        if first * dt < earliest:
+            first += 1
+        if last * dt > latest:
+            last -= 1
+        if first > last:
+            raise ValueError("push schedule must contain a control boundary")
+        if last + ceil(RECOVERY_WINDOW_S / dt) > horizon:
+            raise ValueError("push schedule must leave a full recovery window after the latest push")
+        return first, last
 
 
 @dataclass(frozen=True)
@@ -35,6 +63,7 @@ class StandingConfig:
     settling_tilt_deg: float = LEGACY_SETTLING_RAMP["settling_tilt_deg"]
     settling_window_s: float = LEGACY_SETTLING_RAMP["settling_window_s"]
     nominal_start_fraction: float = 0.0
+    push_schedule: PushSchedule | None = None
 
 
 START_STAGES = ((0.1, 5), (0.2, 10), (0.3, 15))

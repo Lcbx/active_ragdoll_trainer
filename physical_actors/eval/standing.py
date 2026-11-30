@@ -1,6 +1,7 @@
 """Evaluate a standing checkpoint or baseline on paired standing scenarios."""
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from importlib.metadata import version
@@ -10,6 +11,7 @@ from pathlib import Path
 from random import Random
 from statistics import mean
 
+from physical_actors.envs.disturbance import apply_link_forces
 from physical_actors.tasks.standing import (
     DOMAIN_RANGES, LEGACY_SETTLING_RAMP, RECOVERY_SPEED_MPS, RECOVERY_TILT_DEG, RECOVERY_WINDOW_S,
     START_STAGES, StandingConfig,
@@ -28,13 +30,31 @@ TRACE_COLUMNS = (
 ANKLE_GAINS = {"kp": 3.0, "kd": 0.15}
 KICK_TIME_S = 2.0
 KICK_IMPULSE_PER_MASS = 0.3
+STANDING_SCENARIOS = ("recorded", "nominal", "varied", "varied-clean", "kick", "varied-kick")
+KICK_SCENARIOS = ("kick", "varied-kick")
 
 
 def scenarios(split, count):
     """Fixed yaw starts, stable when the requested episode count changes."""
     if not 1 <= count <= SPLIT_SIZE:
         raise ValueError(f"episodes must be between 1 and {SPLIT_SIZE}")
-    return [(seed, Random(seed).uniform(-pi, pi)) for seed in range(SPLIT_STARTS[split], SPLIT_STARTS[split] + count)]
+    return [standing_trial(seed) for seed in range(SPLIT_STARTS[split], SPLIT_STARTS[split] + count)]
+
+
+def standing_trial(seed):
+    return seed, Random(seed).uniform(-pi, pi)
+
+
+def kick_heading(seed, yaw):
+    return yaw + Random(seed + SPLIT_SIZE).uniform(-pi, pi)
+
+
+def kick_window(env):
+    kick_step = ceil(KICK_TIME_S / env.dt)
+    recovery_steps = ceil(RECOVERY_WINDOW_S / env.dt)
+    if env.max_episode_length - recovery_steps < kick_step:
+        raise ValueError("kick evaluation requires a full post-kick recovery window in control steps")
+    return kick_step, recovery_steps
 
 
 def check_contract(current, recorded, *, scenario_override=False):
@@ -43,6 +63,8 @@ def check_contract(current, recorded, *, scenario_override=False):
         contract = json.loads(json.dumps(contract))
         for field in ("num_envs", "episode_seconds"):
             del contract["task"][field]
+        # Evaluation owns its disturbance schedule.
+        contract["task"].pop("push_schedule", None)
         if scenario_override:
             if contract.get("contract_version") not in (1, 2):
                 raise ValueError("unsupported standing checkpoint contract version")
@@ -105,145 +127,156 @@ def _ankle_feedback(env):
     return policy
 
 
-def _rollout(env, policy, trials, *, kick=False, track_settling=False, trace=None):
+def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, track_support=False,
+                  trace=None, live=False):
+    """Advance one control interval per iteration and return scored rows on completion."""
     import torch
 
     if kick:
-        kick_step = ceil(KICK_TIME_S / env.dt)
+        kick_step, recovery_steps = kick_window(env)
+        recovery_start = env.max_episode_length - recovery_steps
+    elif track_support:
         recovery_steps = ceil(RECOVERY_WINDOW_S / env.dt)
         recovery_start = env.max_episode_length - recovery_steps
-        if recovery_start < kick_step:
-            raise ValueError("kick evaluation requires a full post-kick recovery window in control steps")
+        if recovery_start < 0:
+            raise ValueError("supported recovery requires a full recovery window")
+
+    obs = env.get_observations()
+    active = torch.ones(env.num_envs, device=env.device, dtype=torch.bool)
+    steps = torch.zeros_like(active, dtype=torch.long)
+    measured = torch.zeros_like(steps)
+    # 0 active, 1 timeout (survived), 2 fell, 3 simulator fault, 4 invalid policy action.
+    outcome = torch.zeros_like(steps)
+    sums = torch.zeros((env.num_envs, len(METRICS)), device=env.device)
+    zero = torch.zeros_like(env.previous_action)
+    max_drift = torch.zeros_like(active, dtype=torch.float)
+    if trace is not None:
+        start_xy = env.robot.get_links_pos([env.root])[:, 0, :2].clone()
+    trace_options = {"collect_trace": True} if trace is not None or track_support else {}
+    if track_support:
+        supported_window = torch.ones_like(active)
+    if live:
+        if env.num_envs != 1:
+            raise ValueError("live rollout requires one environment")
+        trace_options.update(auto_reset=False, update_visualizer=False)
+    if kick:
+        final_window_peak = zero.new_zeros((env.num_envs, 2))
+        # Each link receives its share of the impulse at its center of mass.
+        angles = [kick_heading(seed, yaw) for seed, yaw in trials]
+        direction = zero.new_tensor([(cos(angle), sin(angle), 0.) for angle in angles])
+        link_forces = (direction[:, None] * env.robot.get_links_mass().reshape(-1, env.n_links, 1)
+                       * (KICK_IMPULSE_PER_MASS / env.cfg.physics_dt))
+    if track_settling:
+        quiet_streak = torch.zeros_like(steps)
+        longest_quiet_streak = torch.zeros_like(steps)
+        first_settled = torch.zeros_like(steps)
+    for step_index in range(env.max_episode_length):
+        actions = zero if policy is None else policy(obs)
+        if kick and step_index == kick_step:
+            ids = active.nonzero(as_tuple=True)[0]
+            if ids.numel():
+                apply_link_forces(env.robot, link_forces[ids], ids)
+        obs, _, done, extras = env.step(torch.where(active[:, None], actions, zero), collect_metrics=True,
+                                        **trace_options)
+        sample = extras["standing_metrics"]
+        fault = sample["simulation_fault"]
+        invalid = sample["invalid_action"]
+        valid = active & ~fault & ~invalid
+        if trace is not None:
+            trace_sample = {
+                **sample, **extras["standing_trace"],
+                "pelvis_displacement_m": (sample["pelvis_xy_m"] - start_xy).norm(dim=1),
+                "action_clipped_fraction": (actions.abs() > 1).float().mean(dim=1),
+            }
+            frame = torch.stack([trace_sample[key] for key in TRACE_COLUMNS], dim=1)
+            trace[step_index] = torch.where(valid[:, None], frame, torch.nan)
+        values = torch.stack([sample[key] for key in METRICS], dim=1)
+        sums += torch.where(valid[:, None], values, 0)
+        measured += valid
+        steps += active
+        drift = torch.where(valid, sample["pelvis_xy_m"].norm(dim=1), 0)
+        max_drift = torch.maximum(max_drift, drift)
+        if kick and step_index >= recovery_start:
+            recovery_sample = torch.stack((sample["tilt_deg"], sample["pelvis_horizontal_speed_mps"]), dim=1)
+            final_window_peak = torch.maximum(final_window_peak, torch.where(valid[:, None], recovery_sample, 0))
+        if track_support and step_index >= recovery_start:
+            contacts = extras["standing_trace"]
+            supported_window &= (valid & (contacts["left_foot_contact"] | contacts["right_foot_contact"])
+                                 & (sample["tilt_deg"] < RECOVERY_TILT_DEG)
+                                 & (sample["pelvis_horizontal_speed_mps"] < RECOVERY_SPEED_MPS))
+        if track_settling and step_index >= kick_step:
+            quiet = (valid & (~done | extras["time_outs"])
+                     & (sample["tilt_deg"] < RECOVERY_TILT_DEG)
+                     & (sample["pelvis_horizontal_speed_mps"] < RECOVERY_SPEED_MPS))
+            quiet_streak = torch.where(active, torch.where(quiet, quiet_streak + 1, 0), quiet_streak)
+            longest_quiet_streak = torch.maximum(longest_quiet_streak, quiet_streak)
+            first_settled = torch.where((first_settled == 0) & (quiet_streak >= recovery_steps),
+                                        step_index + 1 - kick_step, first_settled)
+        end = torch.where(fault, 3, torch.where(invalid, 4, torch.where(extras["time_outs"], 1, 2)))
+        outcome = torch.where(active & done, end, outcome)
+        active &= ~done
+        if not active.any():
+            break
+        yield
+    if active.any():
+        raise RuntimeError("standing episode did not terminate at its time limit")
+
+    # Slip is integrated distance. Other metrics are means over measured control steps.
+    sums[:, :-1] /= measured.clamp_min(1)[:, None]
+    names = ("active", "survived", "fell", "simulation_fault", "invalid_action")
+    recovery = [{} for _ in trials]
+    if kick:
+        recovery = [
+            {"kick_heading_rad": heading,
+             "recovered": end == 1 and tilt < RECOVERY_TILT_DEG and speed < RECOVERY_SPEED_MPS,
+             "final_window_peak_tilt_deg": tilt if end == 1 else None,
+             "final_window_peak_pelvis_horizontal_speed_mps": speed if end == 1 else None}
+            for heading, end, (tilt, speed) in zip(angles, outcome.tolist(), final_window_peak.tolist(), strict=True)
+        ]
+    if track_settling:
+        for row, first, longest, final in zip(recovery, first_settled.tolist(), longest_quiet_streak.tolist(),
+                                             quiet_streak.tolist(), strict=True):
+            row.update(first_settled_seconds_after_kick=first * env.dt if first else None,
+                       longest_quiet_streak_seconds=longest * env.dt,
+                       final_quiet_streak_seconds=final * env.dt)
+    if track_support:
+        for row, supported, end in zip(recovery, supported_window.tolist(), outcome.tolist(), strict=True):
+            row["supported_recovery"] = supported and end == 1
+    return [
+        {"seed": seed, "start_yaw_rad": yaw, "outcome": names[end],
+         "duration_seconds": step * env.dt, "measured_steps": count, "max_pelvis_drift_m": drift,
+         **kick_result,
+         **dict(zip(METRICS, values if count else [None] * len(METRICS)))}
+        for (seed, yaw), end, step, count, values, drift, kick_result in zip(
+            trials, outcome.tolist(), steps.tolist(), measured.tolist(), sums.tolist(), max_drift.tolist(),
+            recovery,
+        )
+    ]
+
+
+def _rollout(env, policy, trials, **options):
+    import torch
 
     with torch.inference_mode():
-        obs = env.get_observations()
-        active = torch.ones(env.num_envs, device=env.device, dtype=torch.bool)
-        steps = torch.zeros_like(active, dtype=torch.long)
-        measured = torch.zeros_like(steps)
-        # 0 active, 1 timeout (survived), 2 fell, 3 simulator fault, 4 invalid policy action.
-        outcome = torch.zeros_like(steps)
-        sums = torch.zeros((env.num_envs, len(METRICS)), device=env.device)
-        zero = torch.zeros_like(env.previous_action)
-        max_drift = torch.zeros_like(active, dtype=torch.float)
-        if trace is not None:
-            start_xy = env.robot.get_links_pos([env.root])[:, 0, :2].clone()
-            trace_options = {"collect_trace": True}
-        else:
-            trace_options = {}
-        if kick:
-            final_window_peak = zero.new_zeros((env.num_envs, 2))
-            # Each link receives its share of the impulse at its center of mass.
-            from genesis.constants import link_ref_frame
-
-            angles = [yaw + Random(seed + SPLIT_SIZE).uniform(-pi, pi) for seed, yaw in trials]
-            direction = zero.new_tensor([(cos(angle), sin(angle), 0.) for angle in angles])
-            link_forces = (direction[:, None] * env.robot.get_links_mass().reshape(-1, env.n_links, 1)
-                           * (KICK_IMPULSE_PER_MASS / env.cfg.physics_dt))
-        if track_settling:
-            quiet_streak = torch.zeros_like(steps)
-            longest_quiet_streak = torch.zeros_like(steps)
-            first_settled = torch.zeros_like(steps)
-        for step_index in range(env.max_episode_length):
-            actions = zero if policy is None else policy(obs)
-            if kick and step_index == kick_step:
-                ids = active.nonzero(as_tuple=True)[0]
-                if ids.numel():
-                    for link in env.robot.links:
-                        link.apply_external_force(link_forces[ids, link.idx_local], envs_idx=ids,
-                                                  ref=link_ref_frame.link_COM)
-            obs, _, done, extras = env.step(torch.where(active[:, None], actions, zero), collect_metrics=True,
-                                            **trace_options)
-            sample = extras["standing_metrics"]
-            fault = sample["simulation_fault"]
-            invalid = sample["invalid_action"]
-            valid = active & ~fault & ~invalid
-            if trace is not None:
-                trace_sample = {
-                    **sample, **extras["standing_trace"],
-                    "pelvis_displacement_m": (sample["pelvis_xy_m"] - start_xy).norm(dim=1),
-                    "action_clipped_fraction": (actions.abs() > 1).float().mean(dim=1),
-                }
-                frame = torch.stack([trace_sample[key] for key in TRACE_COLUMNS], dim=1)
-                trace[step_index] = torch.where(valid[:, None], frame, torch.nan)
-            values = torch.stack([sample[key] for key in METRICS], dim=1)
-            sums += torch.where(valid[:, None], values, 0)
-            measured += valid
-            steps += active
-            drift = torch.where(valid, sample["pelvis_xy_m"].norm(dim=1), 0)
-            max_drift = torch.maximum(max_drift, drift)
-            if kick and step_index >= recovery_start:
-                recovery_sample = torch.stack((sample["tilt_deg"], sample["pelvis_horizontal_speed_mps"]), dim=1)
-                final_window_peak = torch.maximum(final_window_peak, torch.where(valid[:, None], recovery_sample, 0))
-            if track_settling and step_index >= kick_step:
-                quiet = (valid & (~done | extras["time_outs"])
-                         & (sample["tilt_deg"] < RECOVERY_TILT_DEG)
-                         & (sample["pelvis_horizontal_speed_mps"] < RECOVERY_SPEED_MPS))
-                quiet_streak = torch.where(active, torch.where(quiet, quiet_streak + 1, 0), quiet_streak)
-                longest_quiet_streak = torch.maximum(longest_quiet_streak, quiet_streak)
-                first_settled = torch.where((first_settled == 0) & (quiet_streak >= recovery_steps),
-                                            step_index + 1 - kick_step, first_settled)
-            end = torch.where(fault, 3, torch.where(invalid, 4, torch.where(extras["time_outs"], 1, 2)))
-            outcome = torch.where(active & done, end, outcome)
-            active &= ~done
-            if not active.any():
-                break
-        if active.any():
-            raise RuntimeError("standing episode did not terminate at its time limit")
-
-        # Slip is integrated distance. Other metrics are means over measured control steps.
-        sums[:, :-1] /= measured.clamp_min(1)[:, None]
-        names = ("active", "survived", "fell", "simulation_fault", "invalid_action")
-        recovery = [{} for _ in trials]
-        if kick:
-            recovery = [
-                {"kick_heading_rad": heading,
-                 "recovered": end == 1 and tilt < RECOVERY_TILT_DEG and speed < RECOVERY_SPEED_MPS,
-                 "final_window_peak_tilt_deg": tilt if end == 1 else None,
-                 "final_window_peak_pelvis_horizontal_speed_mps": speed if end == 1 else None}
-                for heading, end, (tilt, speed) in zip(angles, outcome.tolist(), final_window_peak.tolist(), strict=True)
-            ]
-        if track_settling:
-            for row, first, longest, final in zip(recovery, first_settled.tolist(), longest_quiet_streak.tolist(),
-                                                 quiet_streak.tolist(), strict=True):
-                row.update(first_settled_seconds_after_kick=first * env.dt if first else None,
-                           longest_quiet_streak_seconds=longest * env.dt,
-                           final_quiet_streak_seconds=final * env.dt)
-        return [
-            {"seed": seed, "start_yaw_rad": yaw, "outcome": names[end],
-             "duration_seconds": step * env.dt, "measured_steps": count, "max_pelvis_drift_m": drift,
-             **kick_result,
-             **dict(zip(METRICS, values if count else [None] * len(METRICS)))}
-            for (seed, yaw), end, step, count, values, drift, kick_result in zip(
-                trials, outcome.tolist(), steps.tolist(), measured.tolist(), sums.tolist(), max_drift.tolist(),
-                recovery,
-            )
-        ]
+        # A generator yields the step boundaries used by the live player.
+        rollout = rollout_steps(env, policy, trials, **options)
+        while True:
+            try:
+                next(rollout)
+            except StopIteration as finished:
+                return finished.value
 
 
-def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64, episode_seconds=None,
-             backend="cpu", scenario="recorded", track_settling=False, action_sample_seed=None,
-             action_std_scale=1.0, trace_path=None):
-    if checkpoint is not None and ankle_feedback:
-        raise ValueError("select either a checkpoint or ankle feedback")
-    if scenario not in ("recorded", "nominal", "varied", "kick"):
-        raise ValueError(f"unknown standing scenario: {scenario}")
-    if track_settling and scenario != "kick":
-        raise ValueError("settling diagnostics require the kick scenario")
-    if action_sample_seed is not None and (checkpoint is None or split != "val"):
-        raise ValueError("sampled actions require a checkpoint and the validation split")
-    if action_sample_seed is not None and not 0 <= action_sample_seed < 2**63:
-        raise ValueError("action sample seed must be in [0, 2**63)")
-    if not 0 < action_std_scale <= 1 or (action_std_scale != 1 and action_sample_seed is None):
-        raise ValueError("scaling action standard deviation requires a sample seed and a scale in (0, 1]")
-    if trace_path is not None and split != "val":
-        raise ValueError("replay traces require the validation split")
+@contextmanager
+def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, backend, scenario, viewer_options=None,
+                     start_stage=None, observation_noise_trial=None):
+    """Open the same policy and simulator for live playback and batched evaluation."""
     import genesis as gs
     from rsl_rl.models import MLPModel
     import torch
 
     from physical_actors.envs.standing import StandingEnv
 
-    trials = scenarios(split, episodes)
     versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
     cfg = StandingConfig()
     if checkpoint is not None:
@@ -258,7 +291,7 @@ def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64,
         recorded = json.loads(contract_bytes)
         if recorded["task"].get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & recorded["task"].keys():
             recorded["task"].update(LEGACY_SETTLING_RAMP)
-        cfg = StandingConfig(**recorded["task"])
+        cfg = StandingConfig(**{key: value for key, value in recorded["task"].items() if key != "push_schedule"})
         model_cfg = dict(identity["ppo"]["actor"])
         groups = identity["ppo"]["obs_groups"]
         if (groups["actor"] != ["actor"] or model_cfg.pop("class_name") != "MLPModel"
@@ -266,18 +299,24 @@ def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64,
                 or model_cfg.get("network_cfg") is not None):
             raise ValueError("expected the nominal standing MLP with proprioceptive actor observations")
     if scenario != "recorded":
-        varied = scenario == "varied"
-        cfg = replace(cfg, perturbed_starts=varied, observation_noise=varied, domain_randomization=varied,
+        varied = scenario in ("varied", "varied-clean", "varied-kick")
+        randomized = scenario == "varied"
+        cfg = replace(cfg, perturbed_starts=varied, observation_noise=randomized, domain_randomization=randomized,
                       nominal_start_fraction=0.0)
     if episode_seconds is None:
-        episode_seconds = 20.0 if cfg.perturbed_starts or scenario == "kick" else 10.0
-    cfg = replace(cfg, num_envs=episodes, episode_seconds=episode_seconds)
+        episode_seconds = 20.0 if cfg.perturbed_starts or scenario in KICK_SCENARIOS else 10.0
+    if start_stage is None:
+        start_stage = len(START_STAGES) - 1
+    elif not cfg.perturbed_starts or not 0 <= start_stage < len(START_STAGES):
+        raise ValueError("start stage requires a varied-start scenario and a valid stage index")
+    cfg = replace(cfg, num_envs=len(trials), episode_seconds=episode_seconds)
     gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], seed=trials[0][0], logging_level="warning")
     try:
         if backend == "gpu" and gs.backend == gs.cpu:
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
-        env = StandingEnv(cfg, initial_yaw=[yaw for _, yaw in trials], start_stage=len(START_STAGES) - 1,
-                          trial_seeds=[seed for seed, _ in trials], trial_count=SPLIT_SIZE)
+        env = StandingEnv(cfg, initial_yaw=[yaw for _, yaw in trials], start_stage=start_stage,
+                          trial_seeds=[seed for seed, _ in trials], trial_count=SPLIT_SIZE,
+                          viewer_options=viewer_options, observation_noise_trial=observation_noise_trial)
         policy = None
         policy_name = "zero_action"
         if checkpoint is not None:
@@ -289,6 +328,40 @@ def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64,
         elif ankle_feedback:
             policy = _ankle_feedback(env)
             policy_name = "ankle_feedback"
+        yield env, policy, policy_name, versions, state["iter"] if checkpoint is not None else None
+    finally:
+        gs.destroy()
+
+
+def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64, episode_seconds=None,
+             backend="cpu", scenario="recorded", track_settling=False, action_sample_seed=None,
+             action_std_scale=1.0, trace_path=None, start_stage=None):
+    if checkpoint is not None and ankle_feedback:
+        raise ValueError("select either a checkpoint or ankle feedback")
+    if scenario not in STANDING_SCENARIOS:
+        raise ValueError(f"unknown standing scenario: {scenario}")
+    kick = scenario in KICK_SCENARIOS
+    if track_settling and not kick:
+        raise ValueError("settling diagnostics require the kick scenario")
+    if action_sample_seed is not None and (checkpoint is None or split != "val"):
+        raise ValueError("sampled actions require a checkpoint and the validation split")
+    if action_sample_seed is not None and not 0 <= action_sample_seed < 2**63:
+        raise ValueError("action sample seed must be in [0, 2**63)")
+    if not 0 < action_std_scale <= 1 or (action_std_scale != 1 and action_sample_seed is None):
+        raise ValueError("scaling action standard deviation requires a sample seed and a scale in (0, 1]")
+    if trace_path is not None and split != "val":
+        raise ValueError("replay traces require the validation split")
+    import genesis as gs
+    import torch
+
+    trials = scenarios(split, episodes)
+    with standing_session(trials, checkpoint=checkpoint, ankle_feedback=ankle_feedback,
+                          episode_seconds=episode_seconds, backend=backend, scenario=scenario,
+                          start_stage=start_stage) as session:
+        env, policy, policy_name, versions, iteration = session
+        cfg = env.cfg
+        track_support = (scenario != "recorded"
+                         and env.max_episode_length >= ceil(RECOVERY_WINDOW_S / env.dt))
         if cfg.perturbed_starts or cfg.domain_randomization:
             start_pose = env.robot.get_qpos().tolist()
             start_velocity = env.robot.get_dofs_velocity().tolist()
@@ -298,8 +371,8 @@ def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64,
         )
         if action_sample_seed is not None:
             policy = _sampled_policy(policy, env.device, action_sample_seed, action_std_scale)
-        records = _rollout(env, policy, trials, kick=scenario == "kick", track_settling=track_settling,
-                           trace=trace)
+        records = _rollout(env, policy, trials, kick=kick, track_settling=track_settling,
+                           track_support=track_support, trace=trace)
         if trace is not None:
             import numpy as np
 
@@ -319,7 +392,7 @@ def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64,
             "split": split, "policy": policy_name, "scenario": scenario,
             "trial_sampling": "per_trial_v2" if cfg.perturbed_starts or cfg.domain_randomization else "fixed_yaw",
             "ankle_feedback_gains": ANKLE_GAINS if ankle_feedback else None,
-            "checkpoint_iteration": None if checkpoint is None else state["iter"],
+            "checkpoint_iteration": iteration,
             "requested_backend": backend, "backend": gs.backend.name, "device": str(env.device),
             "versions": versions, "rig_sha256": env.contract["mjcf_sha256"],
             "task": env.contract["task"], "control_dt_seconds": env.dt,
@@ -331,18 +404,17 @@ def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64,
                               for key in (*METRICS, "max_pelvis_drift_m")},
             **({"kick_time_seconds": ceil(KICK_TIME_S / env.dt) * env.dt,
                 "kick_impulse_per_mass_mps": KICK_IMPULSE_PER_MASS,
-                "recovery_window_seconds": RECOVERY_WINDOW_S,
-                "recovery_tilt_limit_deg": RECOVERY_TILT_DEG,
-                "recovery_speed_limit_mps": RECOVERY_SPEED_MPS,
                 "recovery_fraction": sum(row["recovered"] for row in records) / episodes}
-               if scenario == "kick" else {}),
+               if kick else {}),
+            **({"supported_recovery_fraction": sum(row["supported_recovery"] for row in records) / episodes,
+                "recovery_window_seconds": RECOVERY_WINDOW_S, "recovery_tilt_limit_deg": RECOVERY_TILT_DEG,
+                "recovery_speed_limit_mps": RECOVERY_SPEED_MPS}
+               if track_support else {}),
             "episodes": records,
             **({"action_sample_seed": action_sample_seed, "action_std_scale": action_std_scale,
                 "action_sampling_rng": "dedicated_torch_generator"}
                if action_sample_seed is not None else {}),
         }
-    finally:
-        gs.destroy()
 
 
 def main():
@@ -354,7 +426,9 @@ def main():
     parser.add_argument("--episodes", type=int, default=64)
     parser.add_argument("--episode-seconds", type=float)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
-    parser.add_argument("--scenario", choices=("recorded", "nominal", "varied", "kick"), default="recorded")
+    parser.add_argument("--scenario", choices=STANDING_SCENARIOS, default="recorded")
+    parser.add_argument("--start-stage", type=int, choices=range(len(START_STAGES)),
+                        help="Pose difficulty for varied-start evaluation. Defaults to the hardest stage.")
     parser.add_argument("--track-settling", action="store_true", help="Record post-kick settling time and quiet streaks")
     parser.add_argument("--action-sample-seed", type=int, help="Sample actions for a validation-only replay")
     parser.add_argument("--action-std-scale", type=float, default=1.0,
@@ -372,7 +446,7 @@ def main():
                       episode_seconds=args.episode_seconds, backend=args.backend, scenario=args.scenario,
                       track_settling=args.track_settling, action_sample_seed=args.action_sample_seed,
                       action_std_scale=args.action_std_scale,
-                      trace_path=args.trace_output)
+                      trace_path=args.trace_output, start_stage=args.start_stage)
     if args.output is not None:
         with args.output.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2, allow_nan=False)

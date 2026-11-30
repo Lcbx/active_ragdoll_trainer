@@ -12,7 +12,7 @@ import random
 import subprocess
 import sys
 
-from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP, START_STAGES, StandingConfig
+from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP, START_STAGES, PushSchedule, StandingConfig
 
 
 CURRICULUM_BOUNDARIES = (30_000_000, 60_000_000)
@@ -99,7 +99,7 @@ def _validate(checkpoint, backend, episode_seconds, *, perturbed=False):
     )
 
 
-def _resolve_seed(seed, varied, resume, state):
+def _resolve_seed(seed, varied, resume, state, *, pushed=False):
     if varied and state is not None:
         identity = state["identity"]
         if "pose_bank_seed" in identity:
@@ -117,6 +117,11 @@ def _resolve_seed(seed, varied, resume, state):
         if seed is not None and seed != bank_seed:
             raise ValueError(f"P1b resume requires the original pose-bank seed {bank_seed}")
         return bank_seed
+    if pushed and state is not None:
+        push_seed = state["identity"].get("push_seed")
+        if type(push_seed) is not int or (seed is not None and seed != push_seed):
+            raise ValueError("push-training resume requires the original run seed")
+        return push_seed
     return 0 if seed is None else seed
 
 
@@ -135,7 +140,7 @@ def _rescale_action_std(distribution, scale):
 
 def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_rate=1e-3, schedule="adaptive", resume=None,
           validate_every=None, profile=None, warm_start=None, initial_start_stage=None, add_settling_reward=False,
-          resume_action_std_scale=None):
+          resume_action_std_scale=None, warm_start_action_std_scale=None):
     import genesis as gs
     import numpy as np
     from rsl_rl.runners import OnPolicyRunner
@@ -156,9 +161,12 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         raise ValueError("adding a settling reward requires a resume checkpoint and positive settling reward weight")
     if resume_action_std_scale is not None and (resume is None or not 0 < resume_action_std_scale < 1):
         raise ValueError("reducing action standard deviation requires a resume checkpoint and a scale in (0, 1)")
+    if warm_start_action_std_scale is not None and (warm_start is None or not 0 < warm_start_action_std_scale < 1):
+        raise ValueError("scaling warm-start action standard deviation requires a warm start and a scale in (0, 1)")
     varied = env_cfg.perturbed_starts
+    pushed = env_cfg.push_schedule is not None
     resume_state = None if resume is None else torch.load(resume, weights_only=True, map_location="cpu")
-    seed = _resolve_seed(seed, varied, resume, resume_state)
+    seed = _resolve_seed(seed, varied, resume, resume_state, pushed=pushed)
     if initial_start_stage is None:
         initial_start_stage = 0 if resume_state is None else resume_state["identity"].get("initial_start_stage", 0)
     if type(initial_start_stage) is not int or not 0 <= initial_start_stage < len(START_STAGES):
@@ -172,7 +180,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         raise ValueError("P1b validation requires observation noise and domain randomization")
     steps_per_update = env_cfg.num_envs * steps
     boundaries = [ceil(count / steps_per_update) for count in CURRICULUM_BOUNDARIES] if varied else []
-    if varied and (1_000_000 <= seed < 1_001_000 or 2_000_000 <= seed < 2_001_000):
+    if (varied or pushed) and (1_000_000 <= seed < 1_001_000 or 2_000_000 <= seed < 2_001_000):
         raise ValueError("training seed overlaps a reserved evaluation range")
     gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], seed=seed, logging_level="warning")
     try:
@@ -192,6 +200,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
             identity["pose_bank_seed"] = seed
             if initial_start_stage:
                 identity["initial_start_stage"] = initial_start_stage
+        if pushed:
+            identity["push_seed"] = seed
 
         class StandingRunner(OnPolicyRunner):
             def save(self, path, infos=None):
@@ -209,6 +219,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                     state["resume_action_std_scale"] = resume_action_std_scale
                 if env.nominal_start_rng is not None:
                     state["rng"]["nominal_start"] = env.nominal_start_rng.get_state()
+                if env.push_rng is not None:
+                    state["rng"]["push"] = env.push_rng.get_state()
                 torch.save(state, tmp)
                 tmp.replace(path)
                 self.logger.save_model(str(path), self.current_learning_iteration)
@@ -231,6 +243,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                     torch.cuda.set_rng_state(rng["cuda"], device)
                 if env.nominal_start_rng is not None:
                     env.nominal_start_rng.set_state(rng["nominal_start"])
+                if env.push_rng is not None:
+                    env.push_rng.set_state(rng["push"])
 
         runner = StandingRunner(env, deepcopy(config), str(output), str(device))
         if resume_state is not None:
@@ -250,10 +264,13 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                 raise ValueError("warm-start actor contract differs")
             actor = runner.alg.actor
             weights = dict(state["actor_state_dict"])
-            # Keep the current run's initialized exploration distribution.
-            weights.update({key: value for key, value in actor.state_dict().items()
-                            if key.startswith("distribution.")})
+            if warm_start_action_std_scale is None:
+                # Keep the current run's initialized exploration distribution by default.
+                weights.update({key: value for key, value in actor.state_dict().items()
+                                if key.startswith("distribution.")})
             actor.load_state_dict(weights, strict=True)
+            if warm_start_action_std_scale is not None:
+                _rescale_action_std(actor.distribution, warm_start_action_std_scale)
         metadata = {
             **identity, "environment": asdict(env_cfg), "seed": seed,
             "requested_backend": backend, "device": str(device),
@@ -269,12 +286,14 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
             metadata["added_settling_reward_on_resume"] = True
         if resume_action_std_scale is not None:
             metadata["resume_action_std_scale"] = resume_action_std_scale
+        if warm_start_action_std_scale is not None:
+            metadata["warm_start_action_std_scale"] = warm_start_action_std_scale
         if profile is not None:
             metadata["profile"] = profile
         output.mkdir(parents=True, exist_ok=False)
         (output / "contract.json").write_bytes(contract.encode())
         (output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        if validate_every is None and not varied:
+        if validate_every is None and not varied and not pushed:
             runner.learn(num_learning_iterations=iterations)
             return output / f"model_{runner.current_learning_iteration}.pt"
 
@@ -283,9 +302,9 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         if varied:
             start_stage = max(initial_start_stage,
                               sum(runner.current_learning_iteration >= boundary for boundary in boundaries))
-            if resume_state is not None and start_stage:
-                env.start_stage = start_stage
-                env.reset_all()
+            env.start_stage = start_stage
+        if resume_state is not None and (env.push_rng is not None or varied and start_stage):
+            env.reset_all()
         while remaining:
             start = runner.current_learning_iteration
             end = start + remaining
@@ -311,6 +330,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         (output / "outcome.json").write_text(json.dumps({
             "validation_gate_passed": passed, "final_checkpoint": checkpoint.name,
             "completed_env_steps": (iterations - remaining) * steps * env.num_envs,
+            **({"pushes_applied": env.pushes_applied} if env.push_rng is not None else {}),
         }, indent=2) + "\n", encoding="utf-8")
         return checkpoint
     finally:
@@ -330,6 +350,15 @@ def main():
     parser.add_argument("--schedule", choices=("adaptive", "fixed"), default="adaptive")
     parser.add_argument("--directional-action-scale", action="store_true")
     parser.add_argument("--p1b", action="store_true", help="Enable the perturbed-start standing curriculum")
+    parser.add_argument("--p3", action="store_true", help="Add random mid-episode pushes during training")
+    parser.add_argument("--push-time", type=float, nargs=2, metavar=("EARLIEST", "LATEST"))
+    parser.add_argument("--push-strength", type=float, nargs=2, metavar=("MIN", "MAX"),
+                        help="Horizontal impulse per unit mass in m/s")
+    parser.add_argument("--push-free-fraction", type=float, help="Probability of a training episode without a push")
+    parser.add_argument("--observation-noise", action=argparse.BooleanOptionalAction,
+                        help="Enable or disable sensor noise, enabled by default for P1b")
+    parser.add_argument("--domain-randomization", action=argparse.BooleanOptionalAction,
+                        help="Enable or disable dynamics randomization, enabled by default for P1b")
     parser.add_argument("--nominal-start-fraction", type=float, default=0.0,
                         help="Probability of a nominal pose and zero velocities at a P1b training reset")
     parser.add_argument("--initial-start-stage", type=int, choices=range(len(START_STAGES)),
@@ -344,16 +373,27 @@ def main():
                         help="Add this reward term while restoring PPO state from a checkpoint")
     parser.add_argument("--resume-action-std-scale", type=float,
                         help="Scale the restored Gaussian standard deviation once before resuming PPO")
+    parser.add_argument("--warm-start-action-std-scale", type=float,
+                        help="Initialize exploration from a fraction of the source policy's standard deviation")
     parser.add_argument("--validate-every", type=int, help="Check the 1,000-episode phase gate every N updates")
     parser.add_argument("--profile", type=Path, help="Record the batch-size selection and profile results in run.json")
     checkpoint_source = parser.add_mutually_exclusive_group()
     checkpoint_source.add_argument("--resume", type=Path)
     checkpoint_source.add_argument("--warm-start", type=Path)
     args = parser.parse_args()
-    episode_seconds = args.episode_seconds if args.episode_seconds is not None else (20.0 if args.p1b else 10.0)
+    push_options = {key: value for key, value in {
+        "time_s": tuple(args.push_time) if args.push_time is not None else None,
+        "impulse_per_mass_mps": tuple(args.push_strength) if args.push_strength is not None else None,
+        "push_free_fraction": args.push_free_fraction,
+    }.items() if value is not None}
+    if push_options and not args.p3:
+        parser.error("push options require --p3")
+    episode_seconds = args.episode_seconds if args.episode_seconds is not None else (20.0 if args.p1b or args.p3 else 10.0)
     env_cfg = StandingConfig(num_envs=args.envs, episode_seconds=episode_seconds,
                              directional_action_scale=args.directional_action_scale, perturbed_starts=args.p1b,
-                             observation_noise=args.p1b, domain_randomization=args.p1b,
+                             observation_noise=args.p1b if args.observation_noise is None else args.observation_noise,
+                             domain_randomization=args.p1b if args.domain_randomization is None else args.domain_randomization,
+                             push_schedule=PushSchedule(**push_options) if args.p3 else None,
                              nominal_start_fraction=args.nominal_start_fraction,
                              horizontal_speed_penalty=args.horizontal_speed_penalty,
                              settling_reward_weight=args.settling_reward_weight, sustained_settling=args.sustained_settling)
@@ -363,6 +403,7 @@ def main():
                        validate_every=args.validate_every, warm_start=args.warm_start,
                        initial_start_stage=args.initial_start_stage, add_settling_reward=args.add_settling_reward,
                        resume_action_std_scale=args.resume_action_std_scale,
+                       warm_start_action_std_scale=args.warm_start_action_std_scale,
                        profile=json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else None)
     print(f"Saved {checkpoint}")
 
