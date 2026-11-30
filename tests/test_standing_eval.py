@@ -99,7 +99,8 @@ def test_scenario_override_preserves_actor_action_contract():
     varied = deepcopy(nominal)
     varied.update(contract_version=2, noise={"contact_flip_probability": 0.01},
                   obs_critic_extra=[["friction", 1, "environment", "unitless", 1]])
-    varied["task"].update(perturbed_starts=True, observation_noise=True, domain_randomization=True)
+    varied["task"].update(perturbed_starts=True, observation_noise=True, domain_randomization=True,
+                          nominal_start_fraction=0.25)
     check_contract(nominal, varied, scenario_override=True)
     with pytest.raises(ValueError, match="checkpoint"):
         check_contract(nominal, varied)

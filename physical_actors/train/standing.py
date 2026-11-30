@@ -207,6 +207,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                 )
                 if resume_action_std_scale is not None:
                     state["resume_action_std_scale"] = resume_action_std_scale
+                if env.nominal_start_rng is not None:
+                    state["rng"]["nominal_start"] = env.nominal_start_rng.get_state()
                 torch.save(state, tmp)
                 tmp.replace(path)
                 self.logger.save_model(str(path), self.current_learning_iteration)
@@ -227,6 +229,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                 np.random.set_state((kind, np.asarray(keys, dtype=np.uint32), position, has_gauss, cached))
                 if use_cuda:
                     torch.cuda.set_rng_state(rng["cuda"], device)
+                if env.nominal_start_rng is not None:
+                    env.nominal_start_rng.set_state(rng["nominal_start"])
 
         runner = StandingRunner(env, deepcopy(config), str(output), str(device))
         if resume_state is not None:
@@ -326,6 +330,8 @@ def main():
     parser.add_argument("--schedule", choices=("adaptive", "fixed"), default="adaptive")
     parser.add_argument("--directional-action-scale", action="store_true")
     parser.add_argument("--p1b", action="store_true", help="Enable the perturbed-start standing curriculum")
+    parser.add_argument("--nominal-start-fraction", type=float, default=0.0,
+                        help="Probability of a nominal pose and zero velocities at a P1b training reset")
     parser.add_argument("--initial-start-stage", type=int, choices=range(len(START_STAGES)),
                         help="P1b reset stage to begin at for a fresh run. Resume uses the recorded stage.")
     parser.add_argument("--horizontal-speed-penalty", type=float, default=0.0,
@@ -348,6 +354,7 @@ def main():
     env_cfg = StandingConfig(num_envs=args.envs, episode_seconds=episode_seconds,
                              directional_action_scale=args.directional_action_scale, perturbed_starts=args.p1b,
                              observation_noise=args.p1b, domain_randomization=args.p1b,
+                             nominal_start_fraction=args.nominal_start_fraction,
                              horizontal_speed_penalty=args.horizontal_speed_penalty,
                              settling_reward_weight=args.settling_reward_weight, sustained_settling=args.sustained_settling)
     checkpoint = train(args.output, env_cfg=env_cfg,

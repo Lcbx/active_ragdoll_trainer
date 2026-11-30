@@ -39,6 +39,8 @@ class StandingEnv(VecEnv):
             raise ValueError("settling reward weight must be finite and nonnegative")
         if cfg.sustained_settling and not cfg.settling_reward_weight:
             raise ValueError("sustained settling requires a positive settling reward weight")
+        if not 0 <= cfg.nominal_start_fraction <= 1 or (cfg.nominal_start_fraction and not cfg.perturbed_starts):
+            raise ValueError("nominal start fraction must be in [0, 1] and requires perturbed starts when enabled")
         if any(not isfinite(value) or value <= 0 for value in
                (cfg.settling_speed_mps, cfg.settling_tilt_deg, cfg.settling_window_s)):
             raise ValueError("settling speed, tilt and duration must be finite and positive")
@@ -93,7 +95,7 @@ class StandingEnv(VecEnv):
             raise ValueError("joint limit margin must leave every neutral target reachable")
         action = {"mode": "offset_from_neutral", "clip": 1.0, "margin_rad": cfg.action_margin_rad}
         task = asdict(cfg)
-        for option in ("perturbed_starts", "observation_noise", "domain_randomization"):
+        for option in ("perturbed_starts", "observation_noise", "domain_randomization", "nominal_start_fraction"):
             if not task[option]:
                 del task[option]
         self.reward_weights = dict(REWARD_WEIGHTS)
@@ -191,10 +193,14 @@ class StandingEnv(VecEnv):
             initial_yaw = torch.as_tensor(initial_yaw, dtype=self.reset_qpos.dtype, device=self.device)
             if initial_yaw.shape != (self.num_envs,) or not torch.isfinite(initial_yaw).all():
                 raise ValueError("initial_yaw must contain one finite angle per environment")
+        self.nominal_start_rng = None
         if cfg.perturbed_starts:
             self.start_stage = start_stage
+            bank_seed = torch.initial_seed() if pose_bank_seed is None else pose_bank_seed
+            if cfg.nominal_start_fraction:
+                seed = Random(f"nominal:{bank_seed}").getrandbits(63)
+                self.nominal_start_rng = torch.Generator(device=self.device).manual_seed(seed)
             if trial_seeds is None:
-                bank_seed = torch.initial_seed() if pose_bank_seed is None else pose_bank_seed
                 self.reset_poses = self._build_reset_poses(bank_seed)
             else:
                 self.reset_poses = {start_stage: self._build_trial_poses(trial_seeds, start_stage)}
@@ -326,6 +332,16 @@ class StandingEnv(VecEnv):
             )
             qpos = candidates[poses]
             qpos[:, 3:7] = transform_quat_by_quat(qpos[:, 3:7], orientation)
+            fraction = self.cfg.nominal_start_fraction
+            if fraction:
+                if trial_seeds is None:
+                    nominal = torch.rand(ids.numel(), device=self.device, generator=self.nominal_start_rng) < fraction
+                else:
+                    nominal = torch.tensor([Random(f"nominal:{seed}").random() < fraction for seed in trial_seeds],
+                                           device=self.device)
+                neutral = self.reset_qpos.expand_as(qpos).clone()
+                neutral[:, 3:7] = orientation
+                qpos = torch.where(nominal[:, None], neutral, qpos)
         else:
             qpos = self.reset_qpos.repeat(ids.numel(), 1)
             qpos[:, 3:7] = orientation
@@ -342,6 +358,8 @@ class StandingEnv(VecEnv):
                 velocity = qpos.new_tensor([[rng.gauss(0, 1) for _ in range(6)] for rng in streams]).reshape(-1, 2, 3)
                 speed = qpos.new_tensor([[rng.random(), rng.random()] for rng in streams]).unsqueeze(2)
             velocity = torch.nn.functional.normalize(velocity, dim=2) * (speed * START_SPEED_LIMIT)
+            if fraction:
+                velocity = torch.where(nominal[:, None, None], 0, velocity)
             self.robot.set_dofs_velocity(velocity.flatten(1), self.root_dofs, envs_idx=ids)
         self.robot.control_dofs_position(self.neutral.expand(ids.numel(), -1), self.dofs, envs_idx=ids)
         self.episode_length_buf[ids] = 0

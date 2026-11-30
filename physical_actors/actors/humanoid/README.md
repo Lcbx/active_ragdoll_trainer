@@ -885,6 +885,88 @@ verified for each comparison. Both P1b gates remain open, and the test
 split was held back. Checkpoints, reports and `comparison.json` are in
 `build/p1b/action-noise-replication/`.
 
+#### Matched starting action standard deviation
+
+The follow-up matched the seed 1 quarter-noise branch's starting mean
+Gaussian standard deviation of 0.282681316. Each seed retained its own
+relative per-action standard deviations by scaling the whole saved
+vector. The factors were 0.19259860727806333 on seed 0 and
+0.16252367035634882 on seed 2. To reproduce either run, substitute the
+factor for `--resume-action-std-scale` in the replication command.
+
+Both branches resumed from the same respective update-555 parents as
+the earlier quarter-noise runs. PPO learned the standard deviations
+throughout the 50 updates. The reward, reset banks, optimizer settings,
+budget of 9,830,400 environment steps, and 1,000 paired 20-second
+validation starts per scenario were identical within each comparison.
+
+| Seed | Starting noise | Varied survival | Kick survival | Kick recovery | Mean supported quiet-window fraction in training |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | Quarter of saved std | 63.4% | 69.1% | 0.5% | 0.03757% |
+| 0 | Mean std 0.283 | 57.5% | 41.7% | 0.2% | 0.02971% |
+| 2 | Quarter of saved std | 80.9% | 99.7% | 0.5% | 0.00057% |
+| 2 | Mean std 0.283 | 78.9% | 99.9% | 0.1% | 0.00017% |
+
+Matching the starting mean reduced varied survival and kick recovery
+on both seeds. The number of validation trials that achieved a quiet
+second at any point after the kick fell from 267 to 135 on seed 0 and
+from 236 to 54 on seed 2. Among trials that survived both branches,
+median paired final-second peak planar speed increased by about
+0.06 m/s on seed 0 and 0.05 m/s on seed 2. On seed 2, 998 of the 999
+kick survivors exceeded the final speed cutoff.
+
+The matched branches finished with mean standard deviations of 0.335
+and 0.334. All four new CUDA evaluations recorded zero simulator faults
+and invalid actions. Neither P1b gate was met. The reports, checkpoint
+metadata and verified pairings are in
+`build/p1b/action-noise-matched-std/`.
+
+#### Nominal starts mixed into P1b
+
+`--nominal-start-fraction` sets the probability of choosing the P1a reset
+pose with random yaw and zero velocities at each P1b reset. The same
+observation noise and domain randomization apply to both kinds of starts.
+The fraction defaults to zero and is part of the checkpoint contract
+when enabled. For a resume, pass the same fraction so training can
+restore the reset sampler. Explicit `varied`, `nominal` and `kick`
+evaluation scenarios use their fixed validation or test distributions.
+
+The pilot used seed 0's P1a `model_149.pt` because it recovered on
+81.7% of held-out validation kicks before P1b training. Both branches
+used the original standing reward and 50 PPO updates of 8,192
+environments × 24 steps (9,830,400 environment steps) at curriculum
+stage 0. The treatment replaced each varied training reset with a
+nominal start with 25% probability. Validation still used the hardest
+varied stage and separate paired kick trials, 1,000 of each for 20 s.
+
+```powershell
+python -m physical_actors.train.standing build/p1b/nominal-reset-pilot/mixed `
+    --backend gpu --p1b --envs 8192 --steps 24 --iterations 50 --seed 0 `
+    --warm-start build/p1a/seed-0/model_149.pt --nominal-start-fraction 0.25
+```
+
+Use a separate output directory and omit `--nominal-start-fraction`
+for the varied-only control.
+
+| Checkpoint | Hardest-stage varied survival | Kick survival | Kick recovery |
+| --- | ---: | ---: | ---: |
+| P1a warm start | 19.1% | 81.7% | 81.7% |
+| Varied-only P1b | 0.0% | 8.5% | 8.5% |
+| 25% nominal P1b | 8.3% | 58.1% | 58.1% |
+
+On paired trials the mixed branch gained 496 kick recoveries and 83
+varied survivors, with no losses relative to the control. Every kick
+survivor in both branches satisfied the final quiet window. The
+median longest quiet streak after a kick increased from 0 to 16.26 s
+across all trials. Both branches still fell short of their P1a starting
+point on the two scenarios and of the P1b gates. This was one seed at
+the first curriculum stage.
+
+All four CUDA evaluations recorded zero simulator faults and invalid
+actions. A separate one-update CUDA resume verified the mixed reset
+sampler's checkpoint state. The checkpoints, reports and verified
+pairings are in `build/p1b/nominal-reset-pilot/`.
+
 #### Original seed 0 validation
 
 The first run used the original varied sampler. Each reported cell uses

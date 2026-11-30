@@ -46,7 +46,7 @@ def check_contract(current, recorded, *, scenario_override=False):
         if scenario_override:
             if contract.get("contract_version") not in (1, 2):
                 raise ValueError("unsupported standing checkpoint contract version")
-            for field in ("perturbed_starts", "observation_noise", "domain_randomization"):
+            for field in ("perturbed_starts", "observation_noise", "domain_randomization", "nominal_start_fraction"):
                 contract["task"].pop(field, None)
             for field in ("contract_version", "reset_perturbations", "noise", "domain_randomization"):
                 contract.pop(field, None)
@@ -267,7 +267,8 @@ def evaluate(*, checkpoint=None, ankle_feedback=False, split="val", episodes=64,
             raise ValueError("expected the nominal standing MLP with proprioceptive actor observations")
     if scenario != "recorded":
         varied = scenario == "varied"
-        cfg = replace(cfg, perturbed_starts=varied, observation_noise=varied, domain_randomization=varied)
+        cfg = replace(cfg, perturbed_starts=varied, observation_noise=varied, domain_randomization=varied,
+                      nominal_start_fraction=0.0)
     if episode_seconds is None:
         episode_seconds = 20.0 if cfg.perturbed_starts or scenario == "kick" else 10.0
     cfg = replace(cfg, num_envs=episodes, episode_seconds=episode_seconds)

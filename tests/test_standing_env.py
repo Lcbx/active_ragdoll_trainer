@@ -114,6 +114,7 @@ def test_perturbed_reset_clearance_and_domain_isolation(genesis_cpu, monkeypatch
     assert env.contract["task"]["horizontal_speed_penalty"] == 2.0
     assert env.contract["reward_weights"]["pelvis_horizontal_speed"] == -2.0
     assert env.contract["task"]["settling_reward_weight"] == 0.5
+    assert "nominal_start_fraction" not in env.contract["task"]
     assert "settling_window_s" not in env.contract["task"]
     assert env.contract["reward_weights"]["settling"] == 0.5
     assert env.get_observations()["actor"].shape == (8, 92)
@@ -167,6 +168,36 @@ def test_perturbed_reset_clearance_and_domain_isolation(genesis_cpu, monkeypatch
         torch.testing.assert_close(lower, -upper)
         env.robot.detect_collision()
         assert not env.robot.get_contacts(is_padded=True)["valid_mask"][ids].any()
+
+
+def test_mixed_starts_keep_nominal_pose_and_zero_velocity_with_randomized_domain(genesis_cpu):
+    import torch
+
+    from physical_actors.envs.standing import StandingEnv
+
+    cfg = StandingConfig(num_envs=2, perturbed_starts=True, domain_randomization=True, nominal_start_fraction=0.25)
+    seeds = [1_000_000, 1_000_004]
+    env = StandingEnv(cfg, initial_yaw=[0.7, -0.4], trial_seeds=seeds, trial_count=2)
+    assert env.contract["task"]["nominal_start_fraction"] == 0.25
+    pose = env.robot.get_qpos().clone()
+    velocity = env.robot.get_dofs_velocity().clone()
+    domain = env.domain.clone()
+    expected = env.reset_qpos.clone()
+    expected[3:7] = expected.new_tensor([math.cos(0.2), 0, 0, -math.sin(0.2)])
+    torch.testing.assert_close(pose[1], expected)
+    assert torch.count_nonzero(velocity[1]) == 0
+    assert torch.count_nonzero(velocity[0, env.root_dofs]) > 0
+    assert not torch.equal(pose[0, env.joint_qpos], env.neutral)
+    assert domain[1, 1].item() != 1
+
+    env.previous_action.fill_(0.4)
+    env._reset(torch.tensor([0], device=env.device), yaw=torch.tensor([-0.4], device=env.device),
+               trial_seeds=[seeds[1]])
+    torch.testing.assert_close(env.robot.get_qpos(), expected.expand_as(pose))
+    assert torch.count_nonzero(env.robot.get_dofs_velocity()) == 0
+    torch.testing.assert_close(env.domain, domain[1].expand_as(domain))
+    assert torch.count_nonzero(env.previous_action[0]) == 0
+    assert torch.all(env.previous_action[1] == 0.4)
 
 
 @pytest.mark.parametrize("directional", [False, True])

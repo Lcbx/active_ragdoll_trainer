@@ -34,6 +34,7 @@ class StandingConfig:
     settling_speed_mps: float = LEGACY_SETTLING_RAMP["settling_speed_mps"]
     settling_tilt_deg: float = LEGACY_SETTLING_RAMP["settling_tilt_deg"]
     settling_window_s: float = LEGACY_SETTLING_RAMP["settling_window_s"]
+    nominal_start_fraction: float = 0.0
 
 
 START_STAGES = ((0.1, 5), (0.2, 10), (0.3, 15))
