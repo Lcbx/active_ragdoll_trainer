@@ -12,12 +12,32 @@ import random
 import subprocess
 import sys
 
-from physical_actors.tasks.standing import START_STAGES, StandingConfig
+from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP, START_STAGES, StandingConfig
 
 
 CURRICULUM_BOUNDARIES = (30_000_000, 60_000_000)
 ACTOR_CONTRACT_FIELDS = ("actor", "mjcf_sha256", "frame", "physics_dt", "decimation",
                          "joints", "obs_actor", "action")
+
+
+def _resume_contract_hashes(contract, *, add_settling_reward):
+    task = dict(contract["task"])
+    if add_settling_reward:
+        del task["settling_reward_weight"]
+        task.pop("sustained_settling", None)
+        for field in LEGACY_SETTLING_RAMP:
+            task.pop(field, None)
+        weights = dict(contract["reward_weights"])
+        del weights["settling"]
+        contracts = [{**contract, "task": task, "reward_weights": weights}]
+    else:
+        contracts = [contract]
+        if task.get("sustained_settling") and all(task.get(key) == value for key, value in LEGACY_SETTLING_RAMP.items()):
+            # A legacy hash is valid only with the objective used before the settings were recorded.
+            for field in LEGACY_SETTLING_RAMP:
+                del task[field]
+            contracts.append({**contract, "task": task})
+    return {sha256((json.dumps(item, indent=2, sort_keys=True) + "\n").encode()).hexdigest() for item in contracts}
 
 
 def ppo_config(steps, *, learning_rate=1e-3, schedule="adaptive"):
@@ -100,8 +120,22 @@ def _resolve_seed(seed, varied, resume, state):
     return 0 if seed is None else seed
 
 
+def _rescale_action_std(distribution, scale):
+    import torch
+
+    # Scale the same effective standard deviation that RSL-RL samples from.
+    with torch.no_grad():
+        lower, upper = distribution.std_range
+        parameter = distribution.std_param
+        target = parameter.clamp(lower, upper) * scale
+        if not ((target > lower) & (target < upper)).all():
+            raise ValueError(f"scaled action standard deviations must lie strictly within ({lower:g}, {upper:g})")
+        parameter.copy_(target)
+
+
 def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_rate=1e-3, schedule="adaptive", resume=None,
-          validate_every=None, profile=None, warm_start=None):
+          validate_every=None, profile=None, warm_start=None, initial_start_stage=None, add_settling_reward=False,
+          resume_action_std_scale=None):
     import genesis as gs
     import numpy as np
     from rsl_rl.runners import OnPolicyRunner
@@ -118,9 +152,19 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         raise ValueError(f"iterations and steps must be positive and rollout size divisible by {batches}")
     if resume is not None and warm_start is not None:
         raise ValueError("resume and warm start are mutually exclusive")
+    if add_settling_reward and (resume is None or not env_cfg.settling_reward_weight > 0):
+        raise ValueError("adding a settling reward requires a resume checkpoint and positive settling reward weight")
+    if resume_action_std_scale is not None and (resume is None or not 0 < resume_action_std_scale < 1):
+        raise ValueError("reducing action standard deviation requires a resume checkpoint and a scale in (0, 1)")
     varied = env_cfg.perturbed_starts
     resume_state = None if resume is None else torch.load(resume, weights_only=True, map_location="cpu")
     seed = _resolve_seed(seed, varied, resume, resume_state)
+    if initial_start_stage is None:
+        initial_start_stage = 0 if resume_state is None else resume_state["identity"].get("initial_start_stage", 0)
+    if type(initial_start_stage) is not int or not 0 <= initial_start_stage < len(START_STAGES):
+        raise ValueError("invalid initial standing reset stage")
+    if initial_start_stage and not varied:
+        raise ValueError("a nonzero initial reset stage requires P1b")
     validation_seconds = 20.0 if varied else 10.0
     if validate_every is not None and (validate_every < 1 or env_cfg.episode_seconds != validation_seconds):
         raise ValueError(f"validation requires a positive interval and {validation_seconds:g}-second episodes")
@@ -134,7 +178,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
     try:
         if backend == "gpu" and gs.backend == gs.cpu:
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
-        env = StandingEnv(env_cfg, pose_bank_seed=seed)
+        env = StandingEnv(env_cfg, start_stage=initial_start_stage, pose_bank_seed=seed)
         device = torch.device(env.device)
         use_cuda = device.type == "cuda"
         contract = json.dumps(env.contract, indent=2, sort_keys=True) + "\n"
@@ -146,6 +190,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         if varied:
             identity["start_curriculum_update_boundaries"] = boundaries
             identity["pose_bank_seed"] = seed
+            if initial_start_stage:
+                identity["initial_start_stage"] = initial_start_stage
 
         class StandingRunner(OnPolicyRunner):
             def save(self, path, infos=None):
@@ -159,6 +205,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                          "numpy": (kind, keys.tolist(), position, has_gauss, cached),
                          "cuda": torch.cuda.get_rng_state(device) if use_cuda else None},
                 )
+                if resume_action_std_scale is not None:
+                    state["resume_action_std_scale"] = resume_action_std_scale
                 torch.save(state, tmp)
                 tmp.replace(path)
                 self.logger.save_model(str(path), self.current_learning_iteration)
@@ -167,7 +215,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                 saved_identity = state["identity"]
                 if varied and "pose_bank_seed" not in saved_identity:
                     saved_identity = {**saved_identity, "pose_bank_seed": seed}
-                if saved_identity != identity:
+                hashes = _resume_contract_hashes(env.contract, add_settling_reward=add_settling_reward)
+                if all(saved_identity != {**identity, "contract_sha256": digest} for digest in hashes):
                     raise ValueError("checkpoint environment, PPO config, backend or versions differ")
                 self.alg.load(state, load_cfg=None, strict=True)
                 self.current_learning_iteration = state["iter"] + 1
@@ -182,6 +231,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         runner = StandingRunner(env, deepcopy(config), str(output), str(device))
         if resume_state is not None:
             runner.resume_from(resume_state)
+        if resume_action_std_scale is not None:
+            _rescale_action_std(runner.alg.actor.distribution, resume_action_std_scale)
         if warm_start is not None:
             warm_start = Path(warm_start)
             state = torch.load(warm_start, weights_only=True, map_location="cpu")
@@ -210,6 +261,10 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         }
         if validate_every is not None:
             metadata["validation_interval"] = validate_every
+        if add_settling_reward:
+            metadata["added_settling_reward_on_resume"] = True
+        if resume_action_std_scale is not None:
+            metadata["resume_action_std_scale"] = resume_action_std_scale
         if profile is not None:
             metadata["profile"] = profile
         output.mkdir(parents=True, exist_ok=False)
@@ -221,10 +276,11 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
 
         remaining = iterations
         passed = False
-        start = runner.current_learning_iteration
         if varied:
-            env.start_stage = sum(start >= boundary for boundary in boundaries)
-            if env.start_stage:
+            start_stage = max(initial_start_stage,
+                              sum(runner.current_learning_iteration >= boundary for boundary in boundaries))
+            if resume_state is not None and start_stage:
+                env.start_stage = start_stage
                 env.reset_all()
         while remaining:
             start = runner.current_learning_iteration
@@ -247,7 +303,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
             # RSL-RL records the last completed index. Continue with the next index.
             runner.current_learning_iteration += 1
             if varied:
-                env.start_stage = sum(end >= boundary for boundary in boundaries)
+                env.start_stage = max(initial_start_stage, sum(end >= boundary for boundary in boundaries))
         (output / "outcome.json").write_text(json.dumps({
             "validation_gate_passed": passed, "final_checkpoint": checkpoint.name,
             "completed_env_steps": (iterations - remaining) * steps * env.num_envs,
@@ -270,6 +326,18 @@ def main():
     parser.add_argument("--schedule", choices=("adaptive", "fixed"), default="adaptive")
     parser.add_argument("--directional-action-scale", action="store_true")
     parser.add_argument("--p1b", action="store_true", help="Enable the perturbed-start standing curriculum")
+    parser.add_argument("--initial-start-stage", type=int, choices=range(len(START_STAGES)),
+                        help="P1b reset stage to begin at for a fresh run. Resume uses the recorded stage.")
+    parser.add_argument("--horizontal-speed-penalty", type=float, default=0.0,
+                        help="Additional per-step reward penalty per m/s of horizontal pelvis speed")
+    parser.add_argument("--settling-reward-weight", type=float, default=0.0,
+                        help="Reward slow horizontal pelvis motion when upright and supported by the feet")
+    parser.add_argument("--sustained-settling", action="store_true",
+                        help="Ramp half the settling bonus over a full second of quiet, supported stance")
+    parser.add_argument("--add-settling-reward", action="store_true",
+                        help="Add this reward term while restoring PPO state from a checkpoint")
+    parser.add_argument("--resume-action-std-scale", type=float,
+                        help="Scale the restored Gaussian standard deviation once before resuming PPO")
     parser.add_argument("--validate-every", type=int, help="Check the 1,000-episode phase gate every N updates")
     parser.add_argument("--profile", type=Path, help="Record the batch-size selection and profile results in run.json")
     checkpoint_source = parser.add_mutually_exclusive_group()
@@ -279,11 +347,15 @@ def main():
     episode_seconds = args.episode_seconds if args.episode_seconds is not None else (20.0 if args.p1b else 10.0)
     env_cfg = StandingConfig(num_envs=args.envs, episode_seconds=episode_seconds,
                              directional_action_scale=args.directional_action_scale, perturbed_starts=args.p1b,
-                             observation_noise=args.p1b, domain_randomization=args.p1b)
+                             observation_noise=args.p1b, domain_randomization=args.p1b,
+                             horizontal_speed_penalty=args.horizontal_speed_penalty,
+                             settling_reward_weight=args.settling_reward_weight, sustained_settling=args.sustained_settling)
     checkpoint = train(args.output, env_cfg=env_cfg,
                        backend=args.backend, seed=args.seed, iterations=args.iterations,
                        steps=args.steps, learning_rate=args.learning_rate, schedule=args.schedule, resume=args.resume,
                        validate_every=args.validate_every, warm_start=args.warm_start,
+                       initial_start_stage=args.initial_start_stage, add_settling_reward=args.add_settling_reward,
+                       resume_action_std_scale=args.resume_action_std_scale,
                        profile=json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else None)
     print(f"Saved {checkpoint}")
 

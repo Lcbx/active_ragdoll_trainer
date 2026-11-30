@@ -16,6 +16,7 @@ import torch
 from physical_actors.actors.humanoid.rig import write_rig
 from physical_actors.tasks.standing import (
     DOMAIN_RANGES, FOOT_CONTACT_FLIP_PROBABILITY, OBSERVATION_NOISE, REWARD_WEIGHTS,
+    LEGACY_SETTLING_RAMP,
     START_SPEED_LIMIT, START_STAGES, StandingConfig, standing_terms,
 )
 
@@ -32,6 +33,15 @@ class StandingEnv(VecEnv):
             raise ValueError("positive batch size, timing and decimation are required")
         if not 0 <= start_stage < len(START_STAGES):
             raise ValueError("invalid standing reset stage")
+        if not isfinite(cfg.horizontal_speed_penalty) or cfg.horizontal_speed_penalty < 0:
+            raise ValueError("horizontal speed penalty must be finite and nonnegative")
+        if not isfinite(cfg.settling_reward_weight) or cfg.settling_reward_weight < 0:
+            raise ValueError("settling reward weight must be finite and nonnegative")
+        if cfg.sustained_settling and not cfg.settling_reward_weight:
+            raise ValueError("sustained settling requires a positive settling reward weight")
+        if any(not isfinite(value) or value <= 0 for value in
+               (cfg.settling_speed_mps, cfg.settling_tilt_deg, cfg.settling_window_s)):
+            raise ValueError("settling speed, tilt and duration must be finite and positive")
         self.cfg = cfg
         self.device = gs.device
         self.num_envs = cfg.num_envs
@@ -86,6 +96,19 @@ class StandingEnv(VecEnv):
         for option in ("perturbed_starts", "observation_noise", "domain_randomization"):
             if not task[option]:
                 del task[option]
+        self.reward_weights = dict(REWARD_WEIGHTS)
+        if cfg.horizontal_speed_penalty:
+            self.reward_weights["pelvis_horizontal_speed"] = -cfg.horizontal_speed_penalty
+        else:
+            del task["horizontal_speed_penalty"]
+        if cfg.settling_reward_weight:
+            self.reward_weights["settling"] = cfg.settling_reward_weight
+        else:
+            del task["settling_reward_weight"]
+        if not cfg.sustained_settling:
+            del task["sustained_settling"]
+            for field in LEGACY_SETTLING_RAMP:
+                del task[field]
         if cfg.directional_action_scale:
             self.negative_scale = ((self.neutral - self.low) / 2).clamp(max=0.4)
             self.positive_scale = ((self.high - self.neutral) / 2).clamp(max=0.4)
@@ -125,8 +148,11 @@ class StandingEnv(VecEnv):
         self.previous_action = torch.zeros((self.num_envs, self.num_actions), device=self.device)
         self.episode_length_buf = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.illegal_contact_count = torch.zeros_like(self.episode_length_buf)
+        if cfg.sustained_settling:
+            self.quiet_steps = torch.zeros_like(self.episode_length_buf)
+            self.settling_window_steps = ceil(cfg.settling_window_s / self.dt)
         self.episode_return = torch.zeros(self.num_envs, device=self.device)
-        self.term_sums = torch.zeros((self.num_envs, len(REWARD_WEIGHTS)), device=self.device)
+        self.term_sums = torch.zeros((self.num_envs, len(self.reward_weights)), device=self.device)
         self.gravity_dir = torch.tensor([0., 0., -1.], device=self.device)
         self.noise_rng = None
         self.noise_batch_size = self.num_envs
@@ -159,7 +185,7 @@ class StandingEnv(VecEnv):
                 ["link_ground_contact", self.n_links, "ground", "flag", 1.0],
             ],
             "obs_term_fields": ["name", "dim", "frame", "unit_before_scaling", "scale"],
-            "noise": False, "task": task, "reward_weights": REWARD_WEIGHTS,
+            "noise": False, "task": task, "reward_weights": self.reward_weights,
         }
         if initial_yaw is not None:
             initial_yaw = torch.as_tensor(initial_yaw, dtype=self.reset_qpos.dtype, device=self.device)
@@ -320,6 +346,8 @@ class StandingEnv(VecEnv):
         self.robot.control_dofs_position(self.neutral.expand(ids.numel(), -1), self.dofs, envs_idx=ids)
         self.episode_length_buf[ids] = 0
         self.illegal_contact_count[ids] = 0
+        if self.cfg.sustained_settling:
+            self.quiet_steps[ids] = 0
         self.previous_action[ids] = 0
         self.episode_return[ids] = 0
         self.term_sums[ids] = 0
@@ -380,7 +408,7 @@ class StandingEnv(VecEnv):
         margin = self.cfg.action_margin_rad
         return (self.neutral + clipped_actions * scale).clamp(self.low + margin, self.high - margin)
 
-    def step(self, actions, *, collect_metrics=False):
+    def step(self, actions, *, collect_metrics=False, collect_trace=False):
         cfg = self.cfg
         if actions.shape != self.previous_action.shape:
             raise ValueError(f"expected actions with shape {tuple(self.previous_action.shape)}")
@@ -442,15 +470,27 @@ class StandingEnv(VecEnv):
             foot_contact=contact[:, self.feet], action_change=action_change,
             torque_fraction=torque_fraction, joint_velocity=qdot,
             range_fraction=2 * (q - self.low) / (self.high - self.low) - 1, failed=failed,
+            penalize_horizontal_speed=bool(cfg.horizontal_speed_penalty),
+            reward_settling=bool(cfg.settling_reward_weight),
         )
+        if cfg.sustained_settling or collect_trace:
+            quiet = (~failed & (tilt.rad2deg() < cfg.settling_tilt_deg)
+                     & (velocities[:, 0, :2].norm(dim=1) < cfg.settling_speed_mps)
+                     & contact[:, self.feet].any(dim=1))
+        if cfg.sustained_settling:
+            self.quiet_steps = torch.where(quiet, (self.quiet_steps + 1).clamp_max(self.settling_window_steps), 0)
+            # Preserve half of the dense bonus and ramp the rest over consecutive quiet steps.
+            terms["settling"] *= 0.5 + 0.5 * (self.quiet_steps / self.settling_window_steps)
         weighted = {name: weight * torch.where(fault | invalid_action, 0, terms[name])
-                    for name, weight in REWARD_WEIGHTS.items() if name != "failure"}
-        weighted["failure"] = REWARD_WEIGHTS["failure"] * terms["failure"]
+                    for name, weight in self.reward_weights.items() if name != "failure"}
+        weighted["failure"] = self.reward_weights["failure"] * terms["failure"]
         matrix = torch.stack(list(weighted.values()), dim=1)
         rewards = matrix.sum(dim=1)
         self.term_sums += matrix
         self.episode_return += rewards
         log = {f"/reward/{name}": value.mean() for name, value in weighted.items()}
+        if cfg.sustained_settling:
+            log["/settling/full_quiet_window_fraction"] = (self.quiet_steps == self.settling_window_steps).float().mean()
         log.update({"/end/failure": failed.float().mean(), "/end/timeout": time_out.float().mean(),
                     "/end/tilt": too_tilted.float().mean(), "/end/low_height": too_low.float().mean(),
                     "/end/illegal_contact": persistent_contact.float().mean(),
@@ -469,6 +509,19 @@ class StandingEnv(VecEnv):
                 "pelvis_horizontal_speed_mps": velocities[:, 0, :2].norm(dim=1),
                 "simulation_fault": fault,
                 "invalid_action": invalid_action,
+            }
+        if collect_trace:
+            # Reset clears the contact buffer in place after capturing this frame.
+            extras["standing_trace"] = {
+                "left_foot_contact": contact[:, self.feet[0]].clone(),
+                "right_foot_contact": contact[:, self.feet[1]].clone(),
+                "nonfoot_contact_count": illegal,
+                "pelvis_height_m": positions[:, 0, 2],
+                "head_height_m": positions[:, 1, 2],
+                "failed_tilt": too_tilted,
+                "failed_height": too_low,
+                "failed_contact": persistent_contact,
+                "training_quiet": quiet,
             }
         if ids.numel():
             log["/episode/return"] = self.episode_return[ids].mean()

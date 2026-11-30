@@ -9,16 +9,31 @@ from physical_actors.tasks.standing import REWARD_WEIGHTS, StandingConfig, stand
 def test_standing_rewards_favor_supported_upright_pose():
     torch = pytest.importorskip("torch")
     zeros = torch.zeros((2, 3))
+    root_velocity = torch.tensor([[0.0, 0.0, 0.5], [0.3, 0.4, -0.5]])
     terms = standing_terms(
         tilt=torch.tensor([0.0, 1.57]), height_error=torch.tensor([0.0, -0.8]),
-        pose_error=torch.tensor([0.0, 1.0]), root_velocity=zeros, root_angular_velocity=zeros,
+        pose_error=torch.tensor([0.0, 1.0]), root_velocity=root_velocity, root_angular_velocity=zeros,
         support=torch.tensor([1.0, 0.0]), illegal_contacts=torch.tensor([0, 4]),
         foot_speed=zeros[:, :2], foot_contact=torch.tensor([[True, True], [False, False]]),
         action_change=zeros, torque_fraction=zeros, joint_velocity=zeros, range_fraction=zeros,
-        failed=torch.tensor([False, True]),
+        failed=torch.tensor([False, True]), penalize_horizontal_speed=True,
     )
     rewards = sum(weight * terms[name] for name, weight in REWARD_WEIGHTS.items())
     assert rewards.tolist() == pytest.approx([3.5, -13.0])
+    assert terms["pelvis_horizontal_speed"].tolist() == pytest.approx([0.0, 0.5])
+
+
+def test_settling_reward_depends_on_horizontal_speed_tilt_and_support():
+    torch = pytest.importorskip("torch")
+    zeros = torch.zeros((4, 3))
+    terms = standing_terms(
+        tilt=torch.tensor([0.0, 0.0, 0.0, 0.3]), height_error=zeros[:, 0], pose_error=zeros[:, 0],
+        root_velocity=torch.tensor([[0.0, 0.0, 0.5], [0.09, 0.12, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        root_angular_velocity=zeros, support=torch.tensor([1.5, 1.0, 0.0, 1.0]), illegal_contacts=zeros[:, 0],
+        foot_speed=zeros[:, :2], foot_contact=zeros[:, :2], action_change=zeros, torque_fraction=zeros,
+        joint_velocity=zeros, range_fraction=zeros, failed=zeros[:, 0], reward_settling=True,
+    )
+    assert terms["settling"].tolist() == pytest.approx([1.0, 0.5, 0.0, math.exp(-1)])
 
 
 @pytest.fixture
@@ -36,6 +51,53 @@ def genesis_cpu(monkeypatch, tmp_path):
         gs.destroy()
 
 
+def test_sustained_settling_bonus_ramps_and_subset_reset_clears_it(genesis_cpu, monkeypatch):
+    import torch
+
+    from physical_actors.envs.standing import StandingEnv
+
+    env = StandingEnv(StandingConfig(num_envs=2, settling_reward_weight=0.5, sustained_settling=True))
+    assert env.contract["task"]["sustained_settling"] is True
+    assert env.contract["task"]["settling_speed_mps"] == 0.1
+    assert env.contract["task"]["settling_tilt_deg"] == 5.0
+    assert env.contract["task"]["settling_window_s"] == 1.0
+    assert env.settling_window_steps == 60
+    forces = torch.zeros((env.num_envs, env.n_links, 3), device=env.device)
+    forces[:, env.feet[0], 2] = 2 * env.weight_n
+    velocity = torch.zeros((env.num_envs, 3, 3), device=env.device)
+    quat = forces.new_tensor([1., 0., 0., 0.]).expand(env.num_envs, 1, 4)
+    get_quat = env.robot.get_links_quat
+    get_vel = env.robot.get_links_vel
+    monkeypatch.setattr(env, "_ground_forces", lambda: forces)
+    monkeypatch.setattr(env.robot, "get_links_quat", lambda links: quat if links == [env.torso] else get_quat(links))
+    monkeypatch.setattr(env.robot, "get_links_vel", lambda links: velocity if len(links) == 3 else get_vel(links))
+    action = torch.zeros_like(env.previous_action)
+
+    _, _, _, extras = env.step(action)
+    assert env.quiet_steps.tolist() == [1, 1]
+    assert extras["log"]["/reward/settling"].item() == pytest.approx(0.25 + 0.25 / 60)
+
+    env.quiet_steps.fill_(59)
+    _, _, _, extras = env.step(action)
+    assert extras["log"]["/reward/settling"].item() == pytest.approx(0.5)
+    assert extras["log"]["/settling/full_quiet_window_fraction"].item() == 1.0
+
+    velocity[0, 0, 0] = 0.1
+    env.step(action)
+    assert env.quiet_steps.tolist() == [0, 60]
+    velocity.zero_()
+    env.step(action)
+    env._reset(torch.tensor([1], device=env.device))
+    assert env.quiet_steps.tolist() == [1, 0]
+
+    env.episode_length_buf[1] = env.max_episode_length - 1
+    obs, _, done, extras = env.step(action, collect_trace=True)
+    assert done.tolist() == [False, True]
+    assert extras["standing_trace"]["left_foot_contact"].tolist() == [True, True]
+    assert extras["standing_trace"]["training_quiet"].tolist() == [True, True]
+    assert obs["actor"][1, -len(env.feet):].sum().item() == 0
+
+
 def test_perturbed_reset_clearance_and_domain_isolation(genesis_cpu, monkeypatch):
     import torch
 
@@ -43,11 +105,17 @@ def test_perturbed_reset_clearance_and_domain_isolation(genesis_cpu, monkeypatch
     from physical_actors.tasks.standing import START_STAGES
 
     cfg = StandingConfig(num_envs=8, episode_seconds=20, perturbed_starts=True,
-                         domain_randomization=True, observation_noise=True)
+                         domain_randomization=True, observation_noise=True, horizontal_speed_penalty=2.0,
+                         settling_reward_weight=0.5)
     env = StandingEnv(cfg)
     ids = torch.tensor([1, 3, 7], device=env.device)
     other = torch.tensor([0, 2, 4, 5, 6], device=env.device)
     assert env.contract["contract_version"] == 2
+    assert env.contract["task"]["horizontal_speed_penalty"] == 2.0
+    assert env.contract["reward_weights"]["pelvis_horizontal_speed"] == -2.0
+    assert env.contract["task"]["settling_reward_weight"] == 0.5
+    assert "settling_window_s" not in env.contract["task"]
+    assert env.contract["reward_weights"]["settling"] == 0.5
     assert env.get_observations()["actor"].shape == (8, 92)
     assert env.get_observations()["critic_extra"].shape == (8, 29)
     env.domain[:, -1] = torch.arange(env.num_envs, device=env.device) % 2
@@ -61,7 +129,10 @@ def test_perturbed_reset_clearance_and_domain_isolation(genesis_cpu, monkeypatch
 
     monkeypatch.setattr(env.robot, "control_dofs_position", record_targets)
     actions = torch.full_like(env.previous_action, 0.5)
-    env.step(actions)
+    _, _, _, extras = env.step(actions, collect_metrics=True)
+    torch.testing.assert_close(extras["log"]["/reward/pelvis_horizontal_speed"],
+                               -2.0 * extras["standing_metrics"]["pelvis_horizontal_speed_mps"].mean())
+    assert 0 <= extras["log"]["/reward/settling"] <= 0.5
     env.step(-actions)
     delayed = env.domain[:, -1:] == 1
     torch.testing.assert_close(commands[0], env._position_targets(torch.where(delayed, 0., actions)))
@@ -146,6 +217,26 @@ def test_standing_timeout_and_failure_reset_only_finished_environments(genesis_c
     for _ in range(2):
         new_obs, _, _, _ = env.step(torch.zeros_like(actions))
     assert new_obs["actor"][2, -2:].tolist() == [1.0, 1.0]
+
+
+def test_sampled_replay_reports_nan_standard_deviation_as_invalid_action(genesis_cpu):
+    import torch
+    from rsl_rl.models import MLPModel
+
+    from physical_actors.envs.standing import StandingEnv
+    from physical_actors.eval.standing import _rollout, _sampled_policy, scenarios
+
+    env = StandingEnv(StandingConfig(num_envs=2, episode_seconds=0.05))
+    obs = env.get_observations()
+    actor = MLPModel(obs, {"actor": ["actor"]}, "actor", env.num_actions, hidden_dims=[4],
+                     distribution_cfg={"class_name": "GaussianDistribution", "init_std": 0.6}).eval()
+    with torch.no_grad():
+        actor.distribution.std_param[0] = torch.nan
+        assert actor(obs).isfinite().all()
+    policy = _sampled_policy(actor, env.device, seed=31)
+    rows = _rollout(env, policy, scenarios("val", 2))
+    assert [row["outcome"] for row in rows] == ["invalid_action", "invalid_action"]
+    assert [row["measured_steps"] for row in rows] == [0, 0]
 
 
 def test_standing_reward_sanity_in_simulation(genesis_cpu, monkeypatch):

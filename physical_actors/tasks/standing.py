@@ -3,6 +3,14 @@
 from dataclasses import dataclass
 
 
+# Sustained-settling checkpoints predating these fields used these values.
+LEGACY_SETTLING_RAMP = {
+    "settling_speed_mps": 0.1,
+    "settling_tilt_deg": 5.0,
+    "settling_window_s": 1.0,
+}
+
+
 @dataclass(frozen=True)
 class StandingConfig:
     num_envs: int = 64
@@ -20,10 +28,19 @@ class StandingConfig:
     perturbed_starts: bool = False
     observation_noise: bool = False
     domain_randomization: bool = False
+    horizontal_speed_penalty: float = 0.0
+    settling_reward_weight: float = 0.0
+    sustained_settling: bool = False
+    settling_speed_mps: float = LEGACY_SETTLING_RAMP["settling_speed_mps"]
+    settling_tilt_deg: float = LEGACY_SETTLING_RAMP["settling_tilt_deg"]
+    settling_window_s: float = LEGACY_SETTLING_RAMP["settling_window_s"]
 
 
 START_STAGES = ((0.1, 5), (0.2, 10), (0.3, 15))
 START_SPEED_LIMIT = 0.3
+RECOVERY_WINDOW_S = 1.0
+RECOVERY_TILT_DEG = 5.0
+RECOVERY_SPEED_MPS = 0.1
 OBSERVATION_NOISE = {
     "root_angular_velocity": 0.2,
     "gravity_direction": 0.05,
@@ -52,9 +69,10 @@ REWARD_WEIGHTS = {
 
 def standing_terms(*, tilt, height_error, pose_error, root_velocity, root_angular_velocity,
                    support, illegal_contacts, foot_speed, foot_contact, action_change,
-                   torque_fraction, joint_velocity, range_fraction, failed):
+                   torque_fraction, joint_velocity, range_fraction, failed,
+                   penalize_horizontal_speed=False, reward_settling=False):
     upright = (-(tilt / 0.3).square()).exp()
-    return {
+    terms = {
         "upright": upright,
         "height": (-(height_error / 0.1).square()).exp(),
         "pose": upright * (-pose_error / 0.3**2).exp(),
@@ -72,3 +90,9 @@ def standing_terms(*, tilt, height_error, pose_error, root_velocity, root_angula
         "saturation": (torque_fraction.abs() >= 0.95).float().mean(dim=1),
         "failure": failed.float(),
     }
+    if penalize_horizontal_speed:
+        terms["pelvis_horizontal_speed"] = root_velocity[:, :2].norm(dim=1)
+    if reward_settling:
+        speed_squared = (root_velocity[:, :2] / 0.15).square().sum(dim=1)
+        terms["settling"] = upright * terms["support"] * (1 + speed_squared).reciprocal()
+    return terms
