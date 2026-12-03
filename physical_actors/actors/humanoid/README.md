@@ -38,6 +38,117 @@ RSL-RL 6's `VecEnv` expects observation groups in a TensorDict and uses
 `NUMBA_CACHE_DIR` to a writable temporary directory was necessary to import
 Genesis in the sandbox.
 
+## Walking reference validation
+
+Run the retargeting and CPU collision screen from the repository root.
+The fit uses SciPy and the screen uses Genesis and PyTorch.
+
+```powershell
+python -m physical_actors.refs.humanoid build/walking-reference
+```
+
+The fit converts the dummy's skin-local rotations to world rotations, maps
+asset `(-X, +Z, +Y)` to actor `(+X, +Y, +Z)`, and aligns the arms-out
+bind pose to the physical rig's arms-down neutral. It fits the exported
+hinges in order within their mechanical limits and compares every fitted
+body orientation against Genesis. The baked pelvis translation is used at
+0.1 m per asset unit, with the skin bind translation anchored to the
+physical neutral pelvis. No forward speed is added.
+
+- **Fit and timing.** All 36 samples at 30 Hz fit within the mechanical
+  limits. The largest body orientation residual was 23.5° at the left
+  forearm. The largest adjacent hinge change was 0.241 rad at the left knee.
+  The first and last samples differ by up to 0.059 rad and 2.384 rad/s at
+  the hinges. The clip has no validated cyclic seam.
+- **Root motion and foot slip.** Net forward travel was 0.75 mm over
+  1.167 s. Before floor alignment Genesis detected foot–floor intersections.
+  For the same sole corner within 2 cm of the floor at both ends of a
+  sample interval, median horizontal speed was 1.55 m/s on the left and
+  1.58 m/s on the right. This is a geometric slip proxy. The bake supplies
+  no foot-contact labels, and these checks use static Genesis queries.
+- **Reset candidates.** A separate copy of each sample was translated
+  vertically until its lowest foot corner cleared the floor by 2 mm. The
+  screen requires zero initial velocities, no detected collider pairs,
+  and at most 30° world orientation residual per body. Frames **6–14**
+  and **17–29**, zero-indexed, passed. The other 14 had forearm–pelvis
+  collisions. Passive motion and policy handoff still need validation.
+- **Tracking.** Each knee is outside the symmetric standing action
+  target range in all 36 samples. The root, slip, seam and target-range
+  checks leave this clip suitable only as a source of screened reset poses.
+
+`walking.json` includes the source and simulator rig hashes, ordered joints,
+fit, limit, timing, root and foot diagnostics, and per-frame collision
+results. `walking.npz` contains the unmodified fitted clip as `qpos` and
+`joint_velocity_rad_s`, and the floor-aligned states as `reset_qpos`.
+Use only rows selected by `reset_eligible` for reset experiments and begin
+with zero velocity. Verify the rig hash and joint order against the active
+rig before interpreting the poses. Rerun the screen after changing the rig.
+
+## Forward command following (P2 pilot)
+
+The pilot uses the physical humanoid and existing motors on flat ground.
+The actor observes the current command in its heading frame, ordered right,
+forward and yaw rate. Only the forward channel varies in this pilot. Each
+10-second training episode starts with a zero command. Four in five episodes
+request 0.15–0.40 m/s starting between seconds 1 and 3, for 3–5 seconds, then
+return to zero. The other episodes request zero throughout. The task records
+the schedule, observation units and reward configuration in the checkpoint
+contract.
+
+The reward adds planar velocity and yaw-rate tracking. While moving, the pose
+reward is weaker and broader and the stillness reward is disabled. Air time
+can earn a bonus on touchdown while moving, and intervals without foot support
+are penalized. Reward version 2 caps the combined touchdown bonus at 0.15 per
+control step. Version 1 checkpoints can still be replayed. To continue
+training with the corrected reward, use a warm start.
+
+Use `--p2 --warm-start PATH` to initialize from a compatible standing actor.
+The trainer reuses the saved actor and observation normalizer, with the three
+newly active command input weights zeroed at initialization. The critic and
+optimizer start fresh.
+
+The pilot uses nominal starts, clean observations, fixed
+dynamics and the original symmetric motor target ranges. No reference motion
+or gait timing is given to the actor.
+
+```powershell
+python -m physical_actors.train.standing build/p2/forward-seed-0 --p2 --backend gpu --envs 4096 --iterations 150 --seed 0
+python -m physical_actors.eval.locomotion build/p1a/seed-0/model_149.pt --backend gpu --episodes 256 --output build/p2/baseline.json --trace-output build/p2/baseline.npz
+python -m physical_actors.eval.locomotion build/p2/forward-seed-0/model_149.pt --backend gpu --episodes 256 --output build/p2/update-150.json --trace-output build/p2/update-150.npz
+```
+
+In the paired replay, the cue is 0.30 m/s from 2 to 6 s, with zero before
+and after. The standing baseline retains its zero command input. RMSE is
+the planar pelvis tracking error during the moving interval. The report
+includes the fraction of that interval measured before termination so a
+short failed replay cannot be mistaken for a full command window. It also
+measures contact transitions and whether the actor holds the final second
+with foot support, horizontal pelvis speed below 0.1 m/s and torso tilt
+below 5 degrees. A touchdown is a change from no contact to contact at the
+control sampling rate. The pilot gate requires the actor to receive the cue,
+tracking RMSE below 0.20 m/s, and at least 95% of trials to both survive and
+average at least half the commanded forward speed over the full cue window.
+
+With reward version 1, seed 0 trained from scratch for 150 PPO updates,
+14,745,600 control steps.
+The evaluation ran on CUDA with mean actions and the same 256 initial poses
+and velocities for each checkpoint (validation seeds 1,000,000–1,000,255).
+
+| Policy | Full 10 s | Settled at end | Moving interval measured | Tracking RMSE | Time of median fall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frozen P1a | 256/256 | 256/256 | 100% | 0.300 m/s | — |
+| P2 update 51 | 0/256 | 0/256 | 7.9% | 1.101 m/s | 2.317 s |
+| P2 update 101 | 0/256 | 0/256 | 2.9% | 1.317 m/s | 2.117 s |
+| P2 update 150 | 0/256 | 0/256 | 71.1% | 0.462 m/s | 4.850 s |
+
+The early checkpoints were already drifting before the cue, with median
+horizontal speeds of 0.88 and 1.35 m/s. At update 150 the median pre-cue speed
+was 0.009 m/s. After the cue, every trial registered one right-foot touchdown
+and no left-foot touchdown before falling. No P2 trial reached the stop cue.
+There were zero simulation faults or invalid actions in training and evaluation.
+This clean, single-seed pilot leaves the P2 tracking and start–stop gate open.
+Reports, traces and a pairing audit are in `build/p2`.
+
 ## Provisional physical model
 
 `python -m physical_actors.actors.humanoid.rig build/humanoid_v0` writes MJCF

@@ -470,7 +470,8 @@ usable from this project's checkout alone.
 
 ### 3. Learn coordinated movement
 
-- [ ] Validate any animation reference for joint fit, limits, continuity, timing, root motion, contacts and foot slip. Retarget and regenerate when the rig contract changes; a plausible clip is not a feasible one.
+- [x] Validate the supplied Walking clip against the physical rig. The fit stayed within the mechanical hinge limits. Genesis screened in 22 of 36 floor-aligned frames as static, zero-velocity reset candidates. The unmodified root motion is nearly in place, the near-floor soles slide, and every frame exceeds the symmetric standing controller's target range at the knees. Reserve the screened frames for P4a initialization and require a new validation before using a clip for tracking or after changing the rig. [Walking reference validation](physical_actors/actors/humanoid/README.md#walking-reference-validation)
+- [x] Add a forward-only P2 training task and paired start–walk–stop replay. The first 14.7M-step PPO pilot reduced pre-cue drift and, by update 150, registered one right-foot touchdown per trial. All 256 validation trials still fell before the stop cue, with 0.462 m/s tracking RMSE over the measured portion of the moving interval. The frozen P1a baseline survived all trials and stayed nearly stationary. [Forward command following pilot](physical_actors/actors/humanoid/README.md#forward-command-following-p2-pilot)
 - [ ] Train P2 command following (and P2T where useful) with the autonomy rules of section 1.
 - [ ] Evaluate balance and support transitions, not pose error alone.
 

@@ -64,6 +64,7 @@ class StandingConfig:
     settling_window_s: float = LEGACY_SETTLING_RAMP["settling_window_s"]
     nominal_start_fraction: float = 0.0
     push_schedule: PushSchedule | None = None
+    forward_commands: bool = False
 
 
 START_STAGES = ((0.1, 5), (0.2, 10), (0.3, 15))

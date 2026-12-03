@@ -15,6 +15,7 @@ import torch
 
 from physical_actors.actors.humanoid.rig import write_rig
 from physical_actors.envs.disturbance import apply_link_forces
+from physical_actors.tasks import locomotion
 from physical_actors.tasks.standing import (
     DOMAIN_RANGES, FOOT_CONTACT_FLIP_PROBABILITY, OBSERVATION_NOISE, REWARD_WEIGHTS,
     LEGACY_SETTLING_RAMP,
@@ -50,6 +51,10 @@ class StandingEnv(VecEnv):
         self.num_envs = cfg.num_envs
         self.dt = cfg.physics_dt * cfg.decimation
         self.max_episode_length = ceil(cfg.episode_seconds / self.dt)
+        if cfg.forward_commands:
+            command_contract = locomotion.command_contract(self.dt, self.max_episode_length)
+            if cfg.horizontal_speed_penalty or cfg.settling_reward_weight:
+                raise ValueError("forward commands require the locomotion reward without extra standing bonuses")
         self.push_rng = None
         if cfg.push_schedule is not None:
             self.push_steps = cfg.push_schedule.control_steps(self.dt, self.max_episode_length)
@@ -106,10 +111,12 @@ class StandingEnv(VecEnv):
         action = {"mode": "offset_from_neutral", "clip": 1.0, "margin_rad": cfg.action_margin_rad}
         task = asdict(cfg)
         for option in ("perturbed_starts", "observation_noise", "domain_randomization", "nominal_start_fraction",
-                       "push_schedule"):
+                       "push_schedule", "forward_commands"):
             if not task[option]:
                 del task[option]
         self.reward_weights = dict(REWARD_WEIGHTS)
+        if cfg.forward_commands:
+            self.reward_weights.update(locomotion.REWARD_WEIGHTS)
         if cfg.horizontal_speed_penalty:
             self.reward_weights["pelvis_horizontal_speed"] = -cfg.horizontal_speed_penalty
         else:
@@ -159,6 +166,11 @@ class StandingEnv(VecEnv):
         self.nominal_height = self.reset_qpos[2].item()
         self.reset_qpos[2] += cfg.reset_clearance_m
         self.previous_action = torch.zeros((self.num_envs, self.num_actions), device=self.device)
+        if cfg.forward_commands:
+            self.commands = self.neutral.new_zeros((self.num_envs, 3))
+            self.forward_speed = self.neutral.new_zeros(self.num_envs)
+            self.move_steps = torch.zeros((self.num_envs, 2), dtype=torch.long, device=self.device)
+            self.foot_air_time = self.neutral.new_zeros((self.num_envs, len(self.feet)))
         self.episode_length_buf = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.illegal_contact_count = torch.zeros_like(self.episode_length_buf)
         if cfg.sustained_settling:
@@ -186,7 +198,7 @@ class StandingEnv(VecEnv):
                 ["root_angular_velocity", 3, "root", "rad/s", 0.25],
                 ["gravity_direction", 3, "root", "unit vector", 1.0],
                 ["root_linear_velocity", 3, "root", "m/s", 2.0],
-                ["command (zero for standing)", 3, "heading", "m/s, m/s, rad/s", 1.0],
+                locomotion.STANDING_COMMAND_OBSERVATION.copy(),
                 ["joint_position_offset", self.num_actions, "joint", "rad", 1.0],
                 ["joint_velocity", self.num_actions, "joint", "rad/s", 0.05],
                 ["previous_clipped_action", self.num_actions, "joint", "unitless", 1.0],
@@ -201,6 +213,9 @@ class StandingEnv(VecEnv):
             "obs_term_fields": ["name", "dim", "frame", "unit_before_scaling", "scale"],
             "noise": False, "task": task, "reward_weights": self.reward_weights,
         }
+        if cfg.forward_commands:
+            self.contract["locomotion"] = command_contract
+            self.contract["obs_actor"][3] = locomotion.VELOCITY_COMMAND_OBSERVATION.copy()
         if initial_yaw is not None:
             initial_yaw = torch.as_tensor(initial_yaw, dtype=self.reset_qpos.dtype, device=self.device)
             if initial_yaw.shape != (self.num_envs,) or not torch.isfinite(initial_yaw).all():
@@ -395,10 +410,32 @@ class StandingEnv(VecEnv):
         if self.cfg.sustained_settling:
             self.quiet_steps[ids] = 0
         self.previous_action[ids] = 0
+        if self.cfg.forward_commands:
+            self.commands[ids] = 0
+            self.foot_air_time[ids] = 0
+            self._schedule_commands(ids, trial_seeds)
         self.episode_return[ids] = 0
         self.term_sums[ids] = 0
         if self.push_rng is not None:
             self._schedule_pushes(ids)
+
+    def _schedule_commands(self, ids, trial_seeds):
+        begin, duration = self.contract["locomotion"]["start_steps"], self.contract["locomotion"]["move_duration_steps"]
+        low, high = locomotion.FORWARD_SPEED_MPS
+        quiet = locomotion.QUIET_EPISODE_FRACTION
+        if trial_seeds is None:
+            starts = torch.randint(begin[0], begin[1] + 1, (ids.numel(),), device=self.device)
+            durations = torch.randint(duration[0], duration[1] + 1, (ids.numel(),), device=self.device)
+            speeds = low + (high - low) * torch.rand(ids.numel(), device=self.device)
+            speeds = speeds.masked_fill(torch.rand_like(speeds) < quiet, 0)
+        else:
+            streams = [Random(f"locomotion:{seed}") for seed in trial_seeds]
+            starts = self.move_steps.new_tensor([rng.randint(*begin) for rng in streams])
+            durations = self.move_steps.new_tensor([rng.randint(*duration) for rng in streams])
+            speeds = self.forward_speed.new_tensor([0 if rng.random() < quiet else rng.uniform(low, high)
+                                                   for rng in streams])
+        self.move_steps[ids] = torch.stack((starts, starts + durations), dim=1)
+        self.forward_speed[ids] = speeds
 
     def _schedule_pushes(self, ids):
         schedule = self.cfg.push_schedule
@@ -448,7 +485,7 @@ class StandingEnv(VecEnv):
             transform_by_quat(angular, inverse) * 0.25,
             transform_by_quat(self.gravity_dir.expand_as(velocity), inverse),
             transform_by_quat(velocity, inverse) * 2,
-            torch.zeros_like(velocity),
+            self.commands if self.cfg.forward_commands else torch.zeros_like(velocity),
             self.robot.get_dofs_position(self.dofs) - self.neutral,
             self.robot.get_dofs_velocity(self.dofs) * 0.05,
             self.previous_action, contact[:, self.feet].float(),
@@ -520,6 +557,15 @@ class StandingEnv(VecEnv):
         qdot = self.robot.get_dofs_velocity(self.dofs)
         action_change = actions - self.previous_action
         self.previous_action = actions
+        if cfg.forward_commands or collect_trace:
+            root_quat = self.robot.get_links_quat([self.root])[:, 0]
+            forward = transform_by_quat(self.gravity_dir.new_tensor([0., 1., 0.]).expand_as(angular), root_quat)
+            heading_velocity = locomotion.heading_velocity(velocities[:, 0], forward)
+        if cfg.forward_commands:
+            command = self.commands
+            start, end = self.move_steps.unbind(dim=1)
+            moving = (self.episode_length_buf >= start) & (self.episode_length_buf < end)
+            self.commands = torch.stack((command[:, 0], self.forward_speed * moving, command[:, 2]), dim=1)
         obs = self._observations(forces, contact)
         fault = torch.zeros_like(invalid_action)
         for values in (*obs.values(), positions.flatten(1), velocities.flatten(1), torso_quat,
@@ -535,9 +581,10 @@ class StandingEnv(VecEnv):
         height_error = positions[:, 0, 2] - self.nominal_height
         foot_speed = velocities[:, 1:, :2].norm(dim=2)
         weight_n = self.weight_n * self.domain[:, 1] if cfg.domain_randomization else self.weight_n
+        pose_error = ((q - self.neutral).square() * self.pose_weight).mean(dim=1)
         terms = standing_terms(
             tilt=tilt, height_error=height_error,
-            pose_error=((q - self.neutral).square() * self.pose_weight).mean(dim=1),
+            pose_error=pose_error,
             root_velocity=velocities[:, 0], root_angular_velocity=angular,
             support=forces[:, self.feet, 2].sum(dim=1) / weight_n,
             illegal_contacts=illegal, foot_speed=foot_speed,
@@ -547,6 +594,11 @@ class StandingEnv(VecEnv):
             penalize_horizontal_speed=bool(cfg.horizontal_speed_penalty),
             reward_settling=bool(cfg.settling_reward_weight),
         )
+        if cfg.forward_commands:
+            self.foot_air_time = locomotion.locomotion_terms(
+                terms, command=command, velocity=heading_velocity, yaw_rate=angular[:, 2],
+                tilt=tilt, pose_error=pose_error, feet=contact[:, self.feet], air_time=self.foot_air_time, dt=self.dt,
+            )
         if cfg.sustained_settling or collect_trace:
             quiet = (~failed & (tilt.rad2deg() < cfg.settling_tilt_deg)
                      & (velocities[:, 0, :2].norm(dim=1) < cfg.settling_speed_mps)
@@ -596,6 +648,9 @@ class StandingEnv(VecEnv):
                 "failed_height": too_low,
                 "failed_contact": persistent_contact,
                 "training_quiet": quiet,
+                "pelvis_right_mps": heading_velocity[:, 0],
+                "pelvis_forward_mps": heading_velocity[:, 1],
+                "pelvis_yaw_rate_radps": angular[:, 2],
             }
         if ids.numel():
             log["/episode/return"] = self.episode_return[ids].mean()

@@ -87,6 +87,36 @@ def test_pushes_use_realized_masses_and_reset_only_selected_slots(genesis_cpu, m
     torch.testing.assert_close(env.push_impulse_per_mass[1:], retained, rtol=0, atol=0)
 
 
+def test_forward_command_updates_at_control_boundary_and_resets_only_selected_slot(genesis_cpu, monkeypatch):
+    import torch
+
+    from physical_actors.envs.standing import StandingEnv, locomotion
+
+    env = StandingEnv(StandingConfig(num_envs=2, forward_commands=True))
+    env.move_steps[:] = env.move_steps.new_tensor([[1, 2], [1, 4]])
+    env.forward_speed[:] = 0.3
+    applied_commands = []
+    reward_terms = locomotion.locomotion_terms
+
+    def capture(terms, *, command, **kwargs):
+        applied_commands.append(command.clone())
+        return reward_terms(terms, command=command, **kwargs)
+
+    monkeypatch.setattr(locomotion, "locomotion_terms", capture)
+    zero = torch.zeros_like(env.previous_action)
+    obs, _, _, _ = env.step(zero)
+    assert obs["actor"][:, 10].tolist() == pytest.approx([0.3, 0.3])
+    assert not applied_commands[0].any()
+    obs, _, _, _ = env.step(zero)
+    assert obs["actor"][:, 10].tolist() == pytest.approx([0.0, 0.3])
+    assert applied_commands[1][:, 1].tolist() == pytest.approx([0.3, 0.3])
+    env.foot_air_time[:] = 0.25
+    env._reset(env.move_steps.new_tensor([0]))
+    assert env.foot_air_time.tolist() == [[0.0, 0.0], [0.25, 0.25]]
+    assert env.commands[:, 1].tolist() == pytest.approx([0.0, 0.3])
+    assert env.move_steps[1].tolist() == [1, 4]
+
+
 def test_push_schedule_requires_post_push_time():
     with pytest.raises(ValueError, match="full recovery window"):
         PushSchedule(time_s=(1, 2)).control_steps(0.1, 29)

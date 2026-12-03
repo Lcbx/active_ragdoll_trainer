@@ -1,4 +1,4 @@
-"""Train a standing policy with Genesis and RSL-RL PPO."""
+"""Train a standing or forward-command policy with Genesis and RSL-RL PPO."""
 
 import argparse
 from copy import deepcopy
@@ -12,12 +12,31 @@ import random
 import subprocess
 import sys
 
+from physical_actors.tasks.locomotion import STANDING_COMMAND_OBSERVATION, VELOCITY_COMMAND_OBSERVATION
 from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP, START_STAGES, PushSchedule, StandingConfig
 
 
 CURRICULUM_BOUNDARIES = (30_000_000, 60_000_000)
 ACTOR_CONTRACT_FIELDS = ("actor", "mjcf_sha256", "frame", "physics_dt", "decimation",
                          "joints", "obs_actor", "action")
+
+
+def _warm_start_command_columns(source, target):
+    source_obs = source["obs_actor"]
+    target_obs = target["obs_actor"]
+    columns = None
+    if ("locomotion" not in source and "locomotion" in target
+            and STANDING_COMMAND_OBSERVATION in source_obs):
+        index = source_obs.index(STANDING_COMMAND_OBSERVATION)
+        if target_obs[index:index + 1] == [VELOCITY_COMMAND_OBSERVATION]:
+            offset = sum(term[1] for term in source_obs[:index])
+            columns = slice(offset, offset + STANDING_COMMAND_OBSERVATION[1])
+            source = {**source, "obs_actor": [
+                *source_obs[:index], VELOCITY_COMMAND_OBSERVATION, *source_obs[index + 1:],
+            ]}
+    if any(source[field] != target[field] for field in ACTOR_CONTRACT_FIELDS):
+        raise ValueError("warm-start actor contract differs")
+    return columns
 
 
 def _resume_contract_hashes(contract, *, add_settling_reward):
@@ -165,6 +184,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         raise ValueError("scaling warm-start action standard deviation requires a warm start and a scale in (0, 1)")
     varied = env_cfg.perturbed_starts
     pushed = env_cfg.push_schedule is not None
+    commanded = env_cfg.forward_commands
     resume_state = None if resume is None else torch.load(resume, weights_only=True, map_location="cpu")
     seed = _resolve_seed(seed, varied, resume, resume_state, pushed=pushed)
     if initial_start_stage is None:
@@ -174,13 +194,15 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
     if initial_start_stage and not varied:
         raise ValueError("a nonzero initial reset stage requires P1b")
     validation_seconds = 20.0 if varied else 10.0
+    if commanded and validate_every is not None:
+        raise ValueError("use the locomotion evaluator for P2 checkpoints")
     if validate_every is not None and (validate_every < 1 or env_cfg.episode_seconds != validation_seconds):
         raise ValueError(f"validation requires a positive interval and {validation_seconds:g}-second episodes")
     if varied and validate_every is not None and not (env_cfg.observation_noise and env_cfg.domain_randomization):
         raise ValueError("P1b validation requires observation noise and domain randomization")
     steps_per_update = env_cfg.num_envs * steps
     boundaries = [ceil(count / steps_per_update) for count in CURRICULUM_BOUNDARIES] if varied else []
-    if (varied or pushed) and (1_000_000 <= seed < 1_001_000 or 2_000_000 <= seed < 2_001_000):
+    if (varied or pushed or commanded) and (1_000_000 <= seed < 1_001_000 or 2_000_000 <= seed < 2_001_000):
         raise ValueError("training seed overlaps a reserved evaluation range")
     gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], seed=seed, logging_level="warning")
     try:
@@ -259,11 +281,15 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                 raise ValueError("warm-start checkpoint and contract.json do not match")
             source = json.loads(source)
             target = json.loads(contract)
-            if (any(source[field] != target[field] for field in ACTOR_CONTRACT_FIELDS)
-                    or state["identity"]["ppo"]["actor"] != config["actor"]):
+            command_columns = _warm_start_command_columns(source, target)
+            if state["identity"]["ppo"]["actor"] != config["actor"]:
                 raise ValueError("warm-start actor contract differs")
             actor = runner.alg.actor
             weights = dict(state["actor_state_dict"])
+            if command_columns is not None:
+                # The standing policy never trained on nonzero commands.
+                weights["mlp.0.weight"] = weights["mlp.0.weight"].clone()
+                weights["mlp.0.weight"][:, command_columns] = 0
             if warm_start_action_std_scale is None:
                 # Keep the current run's initialized exploration distribution by default.
                 weights.update({key: value for key, value in actor.state_dict().items()
@@ -293,7 +319,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         output.mkdir(parents=True, exist_ok=False)
         (output / "contract.json").write_bytes(contract.encode())
         (output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        if validate_every is None and not varied and not pushed:
+        if validate_every is None and not varied and not pushed and not commanded:
             runner.learn(num_learning_iterations=iterations)
             return output / f"model_{runner.current_learning_iteration}.pt"
 
@@ -303,7 +329,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
             start_stage = max(initial_start_stage,
                               sum(runner.current_learning_iteration >= boundary for boundary in boundaries))
             env.start_stage = start_stage
-        if resume_state is not None and (env.push_rng is not None or varied and start_stage):
+        if resume_state is not None and (commanded or env.push_rng is not None or varied and start_stage):
             env.reset_all()
         while remaining:
             start = runner.current_learning_iteration
@@ -350,6 +376,7 @@ def main():
     parser.add_argument("--schedule", choices=("adaptive", "fixed"), default="adaptive")
     parser.add_argument("--directional-action-scale", action="store_true")
     parser.add_argument("--p1b", action="store_true", help="Enable the perturbed-start standing curriculum")
+    parser.add_argument("--p2", action="store_true", help="Train start, low forward speed and stop commands")
     parser.add_argument("--p3", action="store_true", help="Add random mid-episode pushes during training")
     parser.add_argument("--push-time", type=float, nargs=2, metavar=("EARLIEST", "LATEST"))
     parser.add_argument("--push-strength", type=float, nargs=2, metavar=("MIN", "MAX"),
@@ -394,6 +421,7 @@ def main():
                              observation_noise=args.p1b if args.observation_noise is None else args.observation_noise,
                              domain_randomization=args.p1b if args.domain_randomization is None else args.domain_randomization,
                              push_schedule=PushSchedule(**push_options) if args.p3 else None,
+                             forward_commands=args.p2,
                              nominal_start_fraction=args.nominal_start_fraction,
                              horizontal_speed_penalty=args.horizontal_speed_penalty,
                              settling_reward_weight=args.settling_reward_weight, sustained_settling=args.sustained_settling)

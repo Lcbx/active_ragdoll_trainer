@@ -77,7 +77,12 @@ def check_contract(current, recorded, *, scenario_override=False):
             ]
         return contract
 
-    if comparable(current) != comparable(recorded):
+    current = comparable(current)
+    recorded = comparable(recorded)
+    if current.get("locomotion", {}).get("version") == 2 and recorded.get("locomotion", {}).get("version") == 1:
+        # Version 2 changes only the touchdown reward. Policy inputs and dynamics are identical.
+        recorded["locomotion"]["version"] = 2
+    if current != recorded:
         raise ValueError("environment differs from the checkpoint's rig or standing contract")
 
 
@@ -128,7 +133,7 @@ def _ankle_feedback(env):
 
 
 def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, track_support=False,
-                  trace=None, live=False):
+                  trace=None, trace_columns=TRACE_COLUMNS, live=False):
     """Advance one control interval per iteration and return scored rows on completion."""
     import torch
 
@@ -188,7 +193,7 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
                 "pelvis_displacement_m": (sample["pelvis_xy_m"] - start_xy).norm(dim=1),
                 "action_clipped_fraction": (actions.abs() > 1).float().mean(dim=1),
             }
-            frame = torch.stack([trace_sample[key] for key in TRACE_COLUMNS], dim=1)
+            frame = torch.stack([trace_sample[key] for key in trace_columns], dim=1)
             trace[step_index] = torch.where(valid[:, None], frame, torch.nan)
         values = torch.stack([sample[key] for key in METRICS], dim=1)
         sums += torch.where(valid[:, None], values, 0)
