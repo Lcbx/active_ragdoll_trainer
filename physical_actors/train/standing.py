@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from physical_actors.tasks.locomotion import STANDING_COMMAND_OBSERVATION, VELOCITY_COMMAND_OBSERVATION
+from physical_actors.tasks.step_stop import COMMAND_INITIAL_STD
 from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP, START_STAGES, PushSchedule, StandingConfig
 
 
@@ -160,6 +161,9 @@ def _rescale_action_std(distribution, scale):
 def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_rate=1e-3, schedule="adaptive", resume=None,
           validate_every=None, profile=None, warm_start=None, initial_start_stage=None, add_settling_reward=False,
           resume_action_std_scale=None, warm_start_action_std_scale=None):
+    if env_cfg.step_and_stop and env_cfg.perturbed_starts:
+        raise ValueError("step-and-stop training requires nominal starts until the paired validation gate is met")
+
     import genesis as gs
     import numpy as np
     from rsl_rl.runners import OnPolicyRunner
@@ -290,6 +294,13 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                 # The standing policy never trained on nonzero commands.
                 weights["mlp.0.weight"] = weights["mlp.0.weight"].clone()
                 weights["mlp.0.weight"][:, command_columns] = 0
+                if env_cfg.step_and_stop:
+                    # The observation count is inherited, so seed the new forward channel's scale.
+                    forward_column = command_columns.start + 1
+                    for key, value in (("obs_normalizer._std", COMMAND_INITIAL_STD),
+                                       ("obs_normalizer._var", COMMAND_INITIAL_STD**2)):
+                        weights[key] = weights[key].clone()
+                        weights[key][..., forward_column] = value
             if warm_start_action_std_scale is None:
                 # Keep the current run's initialized exploration distribution by default.
                 weights.update({key: value for key, value in actor.state_dict().items()
@@ -376,7 +387,9 @@ def main():
     parser.add_argument("--schedule", choices=("adaptive", "fixed"), default="adaptive")
     parser.add_argument("--directional-action-scale", action="store_true")
     parser.add_argument("--p1b", action="store_true", help="Enable the perturbed-start standing curriculum")
-    parser.add_argument("--p2", action="store_true", help="Train start, low forward speed and stop commands")
+    locomotion_mode = parser.add_mutually_exclusive_group()
+    locomotion_mode.add_argument("--p2", action="store_true", help="Train start, low forward speed and stop commands")
+    locomotion_mode.add_argument("--p2-step", action="store_true", help="Train one supported step and stop on a brief cue")
     parser.add_argument("--p3", action="store_true", help="Add random mid-episode pushes during training")
     parser.add_argument("--push-time", type=float, nargs=2, metavar=("EARLIEST", "LATEST"))
     parser.add_argument("--push-strength", type=float, nargs=2, metavar=("MIN", "MAX"),
@@ -408,6 +421,8 @@ def main():
     checkpoint_source.add_argument("--resume", type=Path)
     checkpoint_source.add_argument("--warm-start", type=Path)
     args = parser.parse_args()
+    if args.p2_step and args.p1b:
+        parser.error("--p2-step and --p1b cannot be combined until the paired validation gate is met")
     push_options = {key: value for key, value in {
         "time_s": tuple(args.push_time) if args.push_time is not None else None,
         "impulse_per_mass_mps": tuple(args.push_strength) if args.push_strength is not None else None,
@@ -415,13 +430,18 @@ def main():
     }.items() if value is not None}
     if push_options and not args.p3:
         parser.error("push options require --p3")
-    episode_seconds = args.episode_seconds if args.episode_seconds is not None else (20.0 if args.p1b or args.p3 else 10.0)
+    if args.episode_seconds is not None:
+        episode_seconds = args.episode_seconds
+    elif args.p1b or args.p3:
+        episode_seconds = 20.0
+    else:
+        episode_seconds = 5.3 if args.p2_step else 10.0
     env_cfg = StandingConfig(num_envs=args.envs, episode_seconds=episode_seconds,
                              directional_action_scale=args.directional_action_scale, perturbed_starts=args.p1b,
                              observation_noise=args.p1b if args.observation_noise is None else args.observation_noise,
                              domain_randomization=args.p1b if args.domain_randomization is None else args.domain_randomization,
                              push_schedule=PushSchedule(**push_options) if args.p3 else None,
-                             forward_commands=args.p2,
+                             forward_commands=args.p2 or args.p2_step, step_and_stop=args.p2_step,
                              nominal_start_fraction=args.nominal_start_fraction,
                              horizontal_speed_penalty=args.horizontal_speed_penalty,
                              settling_reward_weight=args.settling_reward_weight, sustained_settling=args.sustained_settling)

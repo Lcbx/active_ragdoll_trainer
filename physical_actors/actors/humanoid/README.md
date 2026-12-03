@@ -149,6 +149,155 @@ There were zero simulation faults or invalid actions in training and evaluation.
 This clean, single-seed pilot leaves the P2 tracking and start–stop gate open.
 Reports, traces and a pairing audit are in `build/p2`.
 
+### P2 warm-start pilot
+
+The second seed-0 pilot initialized the actor from the frozen P1a checkpoint
+and used touchdown reward version 2. It kept the 4,096 environments, 24
+control steps per update, adaptive PPO settings and 150-update budget of the
+from-scratch pilot. After checking update 10, the continuation restored
+training state and began fresh simulator episodes. Both segments together
+used 14,745,600 control steps.
+
+```powershell
+python -m physical_actors.train.standing build/p2/warm-seed-0-early --p2 --warm-start build/p1a/seed-0/model_149.pt --backend gpu --envs 4096 --iterations 10 --seed 0
+python -m physical_actors.train.standing build/p2/warm-seed-0 --p2 --resume build/p2/warm-seed-0-early/model_9.pt --backend gpu --envs 4096 --iterations 140 --seed 0
+python -m physical_actors.eval.locomotion build/p2/warm-seed-0/model_149.pt --backend gpu --episodes 256 --output build/p2/warm-update-150.json --trace-output build/p2/warm-update-150.npz
+```
+
+Each checkpoint used the same 256 validation starts and velocities as the
+frozen baseline above. Pre-cue quiet uses the same support, speed and tilt
+thresholds as the final quiet check, applied to the second before the cue.
+
+| Policy | Quiet before cue | Full 10 s | Settled at end | Tracking RMSE |
+| --- | ---: | ---: | ---: | ---: |
+| Frozen P1a | 256/256 | 256/256 | 256/256 | 0.300 m/s |
+| Warm update 1 | 256/256 | 256/256 | 256/256 | 0.300 m/s |
+| Warm update 10 | 256/256 | 256/256 | 256/256 | 0.300 m/s |
+| Warm update 51 | 0/256 | 0/256 | 0/256 | 1.756 m/s |
+| Warm update 101 | 0/256 | 256/256 | 164/256 | 0.296 m/s |
+| Warm update 150 | 0/256 | 256/256 | 256/256 | 0.284 m/s |
+
+At update 51, backward drift developed before the cue, with a median
+horizontal speed of 1.34 m/s at cue onset and a median fall time of 2.217 s.
+Those replays measured only 5.2% of the moving window. At update 150 every
+trial finished and settled. The actor averaged 0.017 m/s forward during the
+0.30 m/s cue, and one trial registered a single touchdown. No checkpoint
+passed the P2 gate. Training and replay logged no simulator faults or invalid
+actions. The warm-start and from-scratch pilots differ in reward version and
+episode restart as well as actor initialization, so the comparison does not
+isolate the effect of initialization. Reports, traces and `warm-audit.log` are
+in `build/p2`.
+
+### P2 one-step feasibility
+
+The warm-start pilot learned to settle but barely moved under the forward cue.
+This diagnostic tested whether the existing rig and motor targets could
+produce a single forward placement followed by a quiet stop. Starting
+from the frozen P1a actor, a search added four interpolated motor offsets
+over 1.2 s, then returned full control to P1a. The offsets affected the
+leg motors and chest pitch and roll. The free root and normal action bounds
+applied throughout.
+
+A 20-round search ranked 256 sequences per round from the same nominal
+stance after 2 s of standing. The replay panels used different yaw angles,
+reset joint offsets up to 8% of each joint's action scale, and a quiet
+prefix of 1.7–2.3 s. Seven finalists and a zero-offset baseline shared the
+same 32 selection starts. The best finalist was then paired with the
+baseline on 128 fresh starts. These diagnostic seeds are outside the P2
+validation and test splits.
+
+A qualifying placement required at least five consecutive control steps
+with the swing sole more than 5 mm above the floor and the opposite foot in
+contact.
+The swing sole had to reach 2 cm of clearance. At touchdown the swing foot
+had to be at least 12 cm forward of its starting position and 8 cm ahead of
+the other foot. The landing foot then had to carry at least 20% of body weight
+for 100 ms and retain at least 10 cm of its advance. The last second had to
+stay below 0.1 m/s horizontal pelvis speed and 5° torso tilt, with both feet
+in contact and no other ground contact. Load here is sampled vertical
+contact force.
+
+The first ranking pass required clearance to persist right up to touchdown.
+That check missed legitimate landings where the sole crossed 5 mm before
+contact. The final replay kept the selected sequence fixed and tracked the
+whole swing through touchdown. The corrected check found 107 successful
+steps among 128 fresh starts. The frozen P1a control completed zero steps
+and settled on all 128. Both survived every trial.
+
+Of the 115 starts that met pre-cue quiet, 107 completed the step. Of the
+other eight, two lacked a sustained supported swing, two missed the
+placement gate, two loaded the landing foot too briefly, and two missed
+the final quiet stop. The successful right-foot steps advanced the foot
+by a median 17.6 cm at touchdown and the pelvis by 8.4 cm by the end.
+All 107 kept over half the actor's body weight on the landing foot for at
+least 100 ms. At cue onset, RMS joint-angle differences from the search pose
+ranged from 0.35° to 2.81° across the replay panel.
+
+The timed offsets demonstrate that the current motors can produce a
+step and stop. An autonomous actor must still learn when and how to swing
+under the command. The first curriculum stage is a brief forward cue with
+paired zero-cue trials, as described in the [P2 plan](../../../active_ragdolls.md#73-command-following-p2).
+The local scripts, reports and control-step traces are in `build/p2-step`.
+With the writable cache settings below, run them with
+`python -m build.p2-step.search` and `python -m build.p2-step.holdout`.
+
+### P2 autonomous step-and-stop pilot
+
+The `--p2-step` curriculum gives a 0.30 m/s forward command for 1.2 s,
+starting between 1.7 and 2.3 s. It leaves at least 1.8 s after the cue and
+keeps 25% of episodes at zero command. It adds one-time rewards for
+supported swing progress, forward touchdown and sustained landing load.
+The swing must begin during the cue and may finish after it. Load credit
+belongs only to the first qualifying touchdown. The stop term rewards
+quiet, supported stance with the landing foot still forward until a
+second qualifying touchdown. `--p2-step` training requires nominal starts.
+The policy uses the existing command and proprioception
+slots. The warm start zeroes incoming command weights and seeds the
+forward command input's normalization scale at 0.10 m/s.
+
+```powershell
+python -m physical_actors.train.standing build/p2-step/ppo-pilot-v2 --p2-step --backend gpu --envs 4096 --iterations 151 --seed 0 --learning-rate 0.0003 --warm-start build/p1a/seed-0/model_149.pt --warm-start-action-std-scale 0.7
+python -m physical_actors.eval.step_stop build/p2-step/ppo-pilot-v2/model_150.pt --backend gpu --episodes 128 --output build/p2-step/ppo-pilot-v2/final-val.json --trace-output build/p2-step/ppo-pilot-v2/final-val.npz
+```
+
+The archived version 1 seed-0 PPO run used an adaptive learning rate,
+24 control steps per environment per update and 14,843,904 control steps
+total. Training used
+nominal resets with randomized yaw and cue onset, without pushes or
+dynamics randomization. Validation paired each cued trial with the same
+initial state and a zero cue. The pilot required at least 80% complete
+steps on cue and 95% quiet zero-cue trials. A complete step requires a
+quiet second before the cue, a supported swing, exactly one qualifying
+forward touchdown, 100 ms of landing load, forward foot retention and a
+quiet final second. Foot load uses the vertical contact force sampled
+at the last physics substep and normalized by body weight. Version 1
+checkpoints can be evaluated with the corrected scorer. The report records
+load and retention for the first qualifying touchdown, plus whether that
+swing began on cue. Resuming PPO requires the matching reward contract.
+
+| Policy | Quiet before cue | Forward landings in cued trials | Survived on cue | Complete cue steps | Quiet zero cue |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frozen P1a | 128 | 0 | 128 | 0 | 128 |
+| PPO update 1 | 123 | 0 | 128 | 0 | 123 |
+| PPO update 51 | 65 | 0 | 128 | 0 | 65 |
+| PPO update 101 | 0 | 4 | 27 | 0 | 0 |
+| PPO update 151 | 0 | 7 | 12 | 0 | 0 |
+
+Counts are out of 128 trials per arm. The final checkpoint had eight
+trials with qualifying forward touchdowns and fourteen survivors in the
+zero-cue arm. Neither arm had a quiet final second. The pilot failed
+before cue onset on the standing prerequisite and showed no reliable
+step response to the command. In the clean stage-0 pose-and-velocity panel,
+the final policy also completed zero steps and survived 54 of 128 trials
+in each arm. Frozen P1a survived 93 and stayed quiet across the scoring
+window in 55. The training start distribution and cue duration did not
+advance. Validation reports, traces and their independent event audit are
+in `build/p2-step`. Under the corrected scorer, five of the seven cued
+trials with qualifying touchdowns began their first swing during the cue,
+and none completed the task. The updated tracker reproduced all 107
+successes from the archived timed-motor replay. The held-out test split
+was unused.
+
 ## Provisional physical model
 
 `python -m physical_actors.actors.humanoid.rig build/humanoid_v0` writes MJCF

@@ -13,9 +13,9 @@ from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 import torch
 
-from physical_actors.actors.humanoid.rig import write_rig
+from physical_actors.actors.humanoid.rig import humanoid_v0, write_rig
 from physical_actors.envs.disturbance import apply_link_forces
-from physical_actors.tasks import locomotion
+from physical_actors.tasks import locomotion, step_stop
 from physical_actors.tasks.standing import (
     DOMAIN_RANGES, FOOT_CONTACT_FLIP_PROBABILITY, OBSERVATION_NOISE, REWARD_WEIGHTS,
     LEGACY_SETTLING_RAMP,
@@ -51,8 +51,11 @@ class StandingEnv(VecEnv):
         self.num_envs = cfg.num_envs
         self.dt = cfg.physics_dt * cfg.decimation
         self.max_episode_length = ceil(cfg.episode_seconds / self.dt)
+        if cfg.step_and_stop and not cfg.forward_commands:
+            raise ValueError("step-and-stop requires forward commands")
         if cfg.forward_commands:
-            command_contract = locomotion.command_contract(self.dt, self.max_episode_length)
+            task_module = step_stop if cfg.step_and_stop else locomotion
+            command_contract = task_module.command_contract(self.dt, self.max_episode_length)
             if cfg.horizontal_speed_penalty or cfg.settling_reward_weight:
                 raise ValueError("forward commands require the locomotion reward without extra standing bonuses")
         self.push_rng = None
@@ -100,6 +103,9 @@ class StandingEnv(VecEnv):
             return torch.tensor([joint[key] for joint in joints], device=self.device)
 
         self.neutral = joint_values("neutral")
+        foot_bodies = {body.name: body for body in humanoid_v0() if body.name in semantics["feet"]}
+        self.foot_offsets = self.neutral.new_tensor([foot_bodies[name].offset for name in semantics["feet"]])
+        self.foot_half_extents = self.neutral.new_tensor([foot_bodies[name].size for name in semantics["feet"]])
         self.action_scale = joint_values("action_scale")
         self.low, self.high = joint_values("limits").unbind(dim=1)
         self.caps = joint_values("torque_cap")
@@ -111,12 +117,12 @@ class StandingEnv(VecEnv):
         action = {"mode": "offset_from_neutral", "clip": 1.0, "margin_rad": cfg.action_margin_rad}
         task = asdict(cfg)
         for option in ("perturbed_starts", "observation_noise", "domain_randomization", "nominal_start_fraction",
-                       "push_schedule", "forward_commands"):
+                       "push_schedule", "forward_commands", "step_and_stop"):
             if not task[option]:
                 del task[option]
         self.reward_weights = dict(REWARD_WEIGHTS)
         if cfg.forward_commands:
-            self.reward_weights.update(locomotion.REWARD_WEIGHTS)
+            self.reward_weights.update(task_module.REWARD_WEIGHTS)
         if cfg.horizontal_speed_penalty:
             self.reward_weights["pelvis_horizontal_speed"] = -cfg.horizontal_speed_penalty
         else:
@@ -170,7 +176,11 @@ class StandingEnv(VecEnv):
             self.commands = self.neutral.new_zeros((self.num_envs, 3))
             self.forward_speed = self.neutral.new_zeros(self.num_envs)
             self.move_steps = torch.zeros((self.num_envs, 2), dtype=torch.long, device=self.device)
-            self.foot_air_time = self.neutral.new_zeros((self.num_envs, len(self.feet)))
+            if cfg.step_and_stop:
+                self.step_tracker = step_stop.StepTracker(self.neutral, self.num_envs, self.dt)
+                self.step_heading = self.neutral.new_zeros((self.num_envs, 2))
+            else:
+                self.foot_air_time = self.neutral.new_zeros((self.num_envs, len(self.feet)))
         self.episode_length_buf = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.illegal_contact_count = torch.zeros_like(self.episode_length_buf)
         if cfg.sustained_settling:
@@ -412,7 +422,12 @@ class StandingEnv(VecEnv):
         self.previous_action[ids] = 0
         if self.cfg.forward_commands:
             self.commands[ids] = 0
-            self.foot_air_time[ids] = 0
+            if self.cfg.step_and_stop:
+                yaw_angle = 2 * half_yaw
+                self.step_heading[ids] = torch.stack((-yaw_angle.sin(), yaw_angle.cos()), dim=1)
+                self.step_tracker.reset(ids)
+            else:
+                self.foot_air_time[ids] = 0
             self._schedule_commands(ids, trial_seeds)
         self.episode_return[ids] = 0
         self.term_sums[ids] = 0
@@ -420,9 +435,10 @@ class StandingEnv(VecEnv):
             self._schedule_pushes(ids)
 
     def _schedule_commands(self, ids, trial_seeds):
-        begin, duration = self.contract["locomotion"]["start_steps"], self.contract["locomotion"]["move_duration_steps"]
-        low, high = locomotion.FORWARD_SPEED_MPS
-        quiet = locomotion.QUIET_EPISODE_FRACTION
+        contract = self.contract["locomotion"]
+        begin, duration = contract["start_steps"], contract["move_duration_steps"]
+        low, high = contract["forward_speed_mps"]
+        quiet = contract["quiet_episode_fraction"]
         if trial_seeds is None:
             starts = torch.randint(begin[0], begin[1] + 1, (ids.numel(),), device=self.device)
             durations = torch.randint(duration[0], duration[1] + 1, (ids.numel(),), device=self.device)
@@ -517,7 +533,17 @@ class StandingEnv(VecEnv):
         margin = self.cfg.action_margin_rad
         return (self.neutral + clipped_actions * scale).clamp(self.low + margin, self.high - margin)
 
-    def step(self, actions, *, collect_metrics=False, collect_trace=False, auto_reset=True, update_visualizer=True):
+    def foot_geometry(self):
+        """Return world-space collider centers and lowest box points."""
+        xyz = self.robot.get_links_pos(self.feet)
+        quat = self.robot.get_links_quat(self.feet)
+        center = xyz + transform_by_quat(self.foot_offsets.expand_as(xyz), quat)
+        world_up = self.neutral.new_tensor([0., 0., 1.]).expand_as(xyz)
+        local_up = transform_by_quat(world_up, inv_quat(quat))
+        return center, center[..., 2] - (local_up.abs() * self.foot_half_extents).sum(dim=-1)
+
+    def step(self, actions, *, collect_metrics=False, collect_trace=False, collect_step=False,
+             auto_reset=True, update_visualizer=True):
         cfg = self.cfg
         if actions.shape != self.previous_action.shape:
             raise ValueError(f"expected actions with shape {tuple(self.previous_action.shape)}")
@@ -594,7 +620,25 @@ class StandingEnv(VecEnv):
             penalize_horizontal_speed=bool(cfg.horizontal_speed_penalty),
             reward_settling=bool(cfg.settling_reward_weight),
         )
-        if cfg.forward_commands:
+        if cfg.step_and_stop or collect_step:
+            center, lowest = self.foot_geometry()
+            feet = contact[:, self.feet]
+            load = sample[:, self.feet, 2] / (weight_n[:, None] if cfg.domain_randomization else weight_n)
+            step_quiet = (~failed & (tilt.rad2deg() < step_stop.QUIET_TILT_DEG)
+                          & (velocities[:, 0, :2].norm(dim=1) < step_stop.QUIET_SPEED_MPS)
+                          & feet.all(dim=1) & (illegal == 0))
+        if cfg.step_and_stop:
+            step = self.episode_length_buf - 1
+            window = (self.forward_speed > 0) & (step >= start) & (
+                step < end + self.contract["locomotion"]["after_cue_steps"]
+            ) & ~failed
+            cue = command[:, 1] > 0
+            terms["still"] *= ~cue
+            terms.update(self.step_tracker.update(
+                onset=step == start, window=window, cue=cue, forward=(center[..., :2] * self.step_heading[:, None]).sum(-1),
+                lowest=lowest, contact=feet, load=load, quiet=step_quiet,
+            ))
+        elif cfg.forward_commands:
             self.foot_air_time = locomotion.locomotion_terms(
                 terms, command=command, velocity=heading_velocity, yaw_rate=angular[:, 2],
                 tilt=tilt, pose_error=pose_error, feet=contact[:, self.feet], air_time=self.foot_air_time, dt=self.dt,
@@ -624,6 +668,9 @@ class StandingEnv(VecEnv):
                     "/end/invalid_action": invalid_action.float().mean()})
         ids = done.nonzero(as_tuple=True)[0]
         extras = {"time_outs": time_out, "log": log}
+        if collect_step:
+            extras["step_sample"] = {"center": center, "lowest": lowest, "contact": feet, "load": load,
+                                     "quiet": step_quiet}
         if collect_metrics:
             extras["standing_metrics"] = {
                 "tilt_deg": tilt.rad2deg(),

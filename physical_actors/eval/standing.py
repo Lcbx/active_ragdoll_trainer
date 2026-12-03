@@ -80,7 +80,7 @@ def check_contract(current, recorded, *, scenario_override=False):
     current = comparable(current)
     recorded = comparable(recorded)
     if current.get("locomotion", {}).get("version") == 2 and recorded.get("locomotion", {}).get("version") == 1:
-        # Version 2 changes only the touchdown reward. Policy inputs and dynamics are identical.
+        # Both version 2 tasks change reward and scoring while preserving policy inputs and dynamics.
         recorded["locomotion"]["version"] = 2
     if current != recorded:
         raise ValueError("environment differs from the checkpoint's rig or standing contract")

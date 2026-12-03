@@ -212,6 +212,21 @@ Keep upright, height and the penalties above; change or add:
 
 **Command sampling.** Resample every 4 to 8 s. Start with vx in \[-0.3, 0.6\] m/s, vy in \[-0.2, 0.2\], yaw rate in \[-0.6, 0.6\] rad/s, and widen toward vx \[-0.6, 1.2\], vy \[-0.5, 0.5\], yaw rate \[-1.0, 1.0\] when tracking stays above 80% of the maximum. Make 15 to 20% of commands zero. Heading mode samples a target heading `psi*` and sets `w_cmd = clip(1.0 * wrap(psi* - psi), +-w_max)`. Low-pass the training command (time constant 0.3 to 0.5 s) but also evaluate on step commands, since starting and stopping must work for abrupt inputs.
 
+**Step-and-stop pilot.** Warm-start from P1a and begin with a 1.2 s forward
+cue followed by about 1.8 s at zero command. Vary cue onset and mix in
+zero-cue episodes to check that quiet standing survives the transition.
+Keep the existing command and proprioceptive observations. During
+training, reward a supported swing that begins during the forward cue and
+allow it to land after the cue ends. Reward only the first qualifying
+touchdown for sustained load and end the quiet-stop bonus at a second
+qualifying touchdown. Apply the
+[one-step diagnostic's scoring criteria](physical_actors/actors/humanoid/README.md#p2-one-step-feasibility)
+in autonomous replays, including missed steps and loss of quiet
+standing. The pilot trainer requires nominal starts. Widen the initial poses
+and lengthen the moving cue only after
+the actor can reliably step on cue and settle on fresh starts. The
+multi-step P2 tracking and start-stop gates still apply.
+
 ### 7.4 Optional clip tracking (P2T)
 
 A separate contract version. Observation adds clip phase (sin and cos) and K future reference frames (for example at +1, +2 and +4 control steps): reference joint targets and root-relative reference pose. Reward follows the DeepMimic structure as starting weights: pose `exp(-2 * sum_j angle_error_j^2)` at 0.65, joint velocity `exp(-0.1 * sum_j err^2)` at 0.1, end-effector positions in a root-relative frame `exp(-40 * sum_e err^2)` at 0.15, centre of mass `exp(-10 * err^2)` at 0.1. Initialize episodes from random clip phases (reference-state initialization) with small noise, and terminate early on large pose error or a fall. The reference is a target only; the physical root stays free. Validate the clip first (section 11, step 3) and regenerate it when the rig contract changes.
@@ -472,6 +487,10 @@ usable from this project's checkout alone.
 
 - [x] Validate the supplied Walking clip against the physical rig. The fit stayed within the mechanical hinge limits. Genesis screened in 22 of 36 floor-aligned frames as static, zero-velocity reset candidates. The unmodified root motion is nearly in place, the near-floor soles slide, and every frame exceeds the symmetric standing controller's target range at the knees. Reserve the screened frames for P4a initialization and require a new validation before using a clip for tracking or after changing the rig. [Walking reference validation](physical_actors/actors/humanoid/README.md#walking-reference-validation)
 - [x] Add a forward-only P2 training task and paired start–walk–stop replay. The first 14.7M-step PPO pilot reduced pre-cue drift and, by update 150, registered one right-foot touchdown per trial. All 256 validation trials still fell before the stop cue, with 0.462 m/s tracking RMSE over the measured portion of the moving interval. The frozen P1a baseline survived all trials and stayed nearly stationary. [Forward command following pilot](physical_actors/actors/humanoid/README.md#forward-command-following-p2-pilot)
+- [x] Run a P2 warm-start pilot from the frozen P1a actor with the corrected touchdown reward. Balance regressed by update 51 and all 256 validation trials fell. By update 150 all survived and settled, with mean forward speed of 0.017 m/s under a 0.30 m/s cue. The pilot did not pass P2. [P2 warm-start pilot](physical_actors/actors/humanoid/README.md#p2-warm-start-pilot)
+- [x] Check whether the current motor bounds allow a forward step and stop from P1a. One timed motor sequence passed 107 of 128 fresh starts, including 107 of 115 with a quiet pre-cue stance. All 128 trials survived. [P2 one-step feasibility](physical_actors/actors/humanoid/README.md#p2-one-step-feasibility)
+- [x] Run the initial autonomous step-and-stop pilot in section 7.3. After 14.84M control steps, the final policy completed 0 of 128 cued steps and lost quiet stance in all 128 zero-cue trials. It produced qualifying forward landings in seven cued trials and eight zero-cue trials. [P2 autonomous step-and-stop pilot](physical_actors/actors/humanoid/README.md#p2-autonomous-step-and-stop-pilot)
+- [ ] Preserve the validated zero-cue standing behavior while learning the cue response. Recheck the paired step-and-stop gate before widening training starts or extending the moving interval.
 - [ ] Train P2 command following (and P2T where useful) with the autonomy rules of section 1.
 - [ ] Evaluate balance and support transitions, not pose error alone.
 

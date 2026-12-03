@@ -65,6 +65,7 @@ class StandingConfig:
     nominal_start_fraction: float = 0.0
     push_schedule: PushSchedule | None = None
     forward_commands: bool = False
+    step_and_stop: bool = False
 
 
 START_STAGES = ((0.1, 5), (0.2, 10), (0.3, 15))
