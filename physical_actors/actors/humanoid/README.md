@@ -1397,6 +1397,898 @@ parent on each disturbance scenario. The run covered one training seed,
 clean dynamics, and the first reset stage. Checkpoints, logs, paired reports
 and comparison scripts are in `build/recovery-start-pilot/`.
 
+#### P1b critic and optimizer transfer
+
+Two P1b branches started from the P1a seed 0 actor, its observation
+normalizer, and one quarter of its saved exploration standard deviation.
+One branch also loaded the P1a critic, its observation normalizer and the
+PPO Adam state. The other initialized its critic and optimizer from scratch.
+Both used a fixed learning rate of `1e-5`, including in the restored Adam
+parameter groups. Each ran 100 updates with 2,048 environments and 24 steps
+per update, for 4,915,200 environment steps. Both used the original standing
+reward, clean stage-0 starts with 25% nominal resets, seed 0, and fixed
+dynamics. Pushes were disabled during training.
+
+Both runs started a new P1b curriculum with matched RNG streams. The
+initial observations and all 24 sampled action batches before the first
+PPO update matched exactly. The retained branch loaded 17 Adam parameter
+states, each at optimizer step 3,000. The experiment transfers critic and
+optimizer state together.
+
+Supported recoveries are counted out of 256 paired 20-second validation
+trials per scenario, using mean actions. The evaluation kick was 0.30 m/s
+at two seconds. All 6,400 episodes completed with zero simulator faults
+or invalid actions.
+
+| Validation scenario | P1a parent | Fresh, 51 updates | Retained, 51 updates | Fresh, 100 updates | Retained, 100 updates |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nominal, no kick | 256 | 256 | 256 | 256 | 256 |
+| Mild varied starts, no kick | 190 | 183 | 175 | 173 | 177 |
+| Hard varied starts, no kick | 69 | 62 | 66 | 59 | 58 |
+| Nominal with kick | 205 | 191 | 198 | 174 | 188 |
+| Mild varied starts with kick | 159 | 153 | 137 | 125 | 133 |
+
+At 100 updates, retaining PPO state recovered 14 additional nominal kick
+trials and lost none compared with the fresh branch. It still lost 17 of
+the parent's nominal kick recoveries and gained none. Both branches lost
+kick recoveries between 51 and 100 updates. Every disturbance score at
+both checkpoints remained below the parent. This comparison used one
+training seed, clean observations, and fixed dynamics. The P1a checkpoint
+remains the recovery baseline for P3.
+
+Local scripts, initialization audits, checkpoints, and trial reports are in
+`build/p1b-state-transfer/`. From the repository root, run the two training
+commands followed by the evaluator with the writable cache settings above.
+
+```powershell
+python -m build.p1b-state-transfer.run retained
+python -m build.p1b-state-transfer.run fresh
+python -m build.p1b-state-transfer.evaluate all
+```
+
+## P1b pose and velocity ablation
+
+The frozen seed-0 P1a parent ran mean actions on 256 paired, clean
+validation seeds for 20 seconds per trial. Each seed kept its yaw, its
+collision-screened pose when enabled, and its root velocity vector when
+enabled. Pose-only trials started with zero velocity. Velocity-only
+trials used the yaw-matched nominal pose. The position and velocity
+readbacks verified each pairing before rollout. Mild pose ranges were
+up to 0.1 rad per joint and 5° of tilt. Hard pose ranges were up to
+0.3 rad and 15°. Both stages used the same root linear and angular speed
+limits of 0.3 m/s and 0.3 rad/s.
+
+| Reset factors | Mild recovery | Hard recovery | Mild median fall | Hard median fall |
+| --- | ---: | ---: | ---: | ---: |
+| Nominal | 256/256 | 256/256 | — | — |
+| Pose only | 211/256 | 68/256 | 1.63 s | 1.26 s |
+| Root velocity only | 227/256 | 227/256 | 2.08 s | 2.08 s |
+| Pose and root velocity | 190/256 | 69/256 | 1.68 s | 1.23 s |
+
+Recovery was most sensitive to pose offsets at the hard stage. At
+the mild stage, adding root velocity to the pose offsets gained 13
+recoveries and lost 34 on the same seeds. All 45 mild pose-only falls
+registered foot contact by 100 ms. Of those, 17 retained at least one
+foot contact every control step after first contact, 25 lost and
+regained contact, and three lost contact without regaining it before
+failure.
+
+The targeted continuation trained on mild pose offsets with zero root
+velocity and 25% nominal resets. It used the same parent actor, retained
+critic and Adam state, fixed learning rate of `1e-5`, quarter saved
+action standard deviation, standing reward, seed 0, and clean
+observations and dynamics as the combined-start continuation. The
+budget was 100 updates with 2,048 environments and 24 control steps
+per update, totaling 4,915,200 steps.
+
+| Validation scenario | P1a parent | Pose-only training, 51 updates | Pose-only training, 100 updates |
+| --- | ---: | ---: | ---: |
+| Nominal, no kick | 256 | 256 | 256 |
+| Mild pose only | 211 | 205 | 202 |
+| Root velocity only | 227 | 216 | 212 |
+| Mild pose and root velocity | 190 | 185 | 170 |
+| Hard pose and root velocity | 69 | 64 | 57 |
+| Nominal with standard kick | 205 | 194 | 186 |
+
+At 100 updates, the targeted policy gained four and lost 13 of the
+parent's mild pose-only recoveries. It gained zero and lost 19 on
+standard kicks. On mild combined starts, pose-only training initially
+scored 185 against 175 for the previous combined-start continuation
+at 51 updates. At 100 updates the ranking reversed, at 170 against
+177. The parent remains the recovery baseline. This was a single-seed
+training comparison with clean mean-action validation. Across the
+ablation and targeted checkpoint checks, all 5,120 new episodes
+completed with zero simulator faults or invalid actions.
+
+The local scripts, checkpoints, and paired reports are in
+`build/p1b-start-factors/`. The training harness reuses the local
+state-transfer harness above and records the reset override in the
+checkpoint contract. With the writable cache settings, run from
+the repository root.
+
+```powershell
+python -m build.p1b-start-factors.replay
+python -m build.p1b-start-factors.train_target pose 0
+python -m build.p1b-start-factors.evaluate_target pose 0
+```
+
+## P1b early stabilization reward pilot
+
+The pilot kept the mild pose-only resets, 25% nominal starts, seed 0,
+retained critic and Adam state, fixed learning rate of `1e-5`, quarter
+saved action standard deviation, and 4,915,200-step budget. The preceding
+pose-only continuation supplied the standing-reward control. Both runs
+matched the initial observations, actor and critic parameters, RNG states,
+and sampled actions across the first 24 control steps.
+
+The treatment added four times the signed decrease in stabilization cost
+on supported, non-failure steps during the first two seconds. The cost is
+the mean of torso tilt divided by 0.3 rad and horizontal pelvis speed
+divided by 0.3 m/s, with each component capped at 1. The comparison starts
+at the reset state and advances on each eligible step, so a loss of foot
+contact leaves the previous cost in place. Improvement and deterioration
+contribute with opposite signs.
+
+Each count is out of 256 paired validation starts, with 20 seconds per
+trial, clean observations, fixed dynamics, and mean actions. The audit
+matched initial states and kick headings across policies. The 3,072 new
+CUDA replays recorded zero simulator faults or invalid actions.
+
+| Validation scenario | P1a parent | Control, 51 updates | Treatment, 51 updates | Control, 100 updates | Treatment, 100 updates |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nominal, no kick | 256 | 256 | 256 | 256 | 256 |
+| Mild pose only | 211 | 205 | 204 | 202 | 198 |
+| Root velocity only | 227 | 216 | 218 | 212 | 213 |
+| Mild pose and root velocity | 190 | 185 | 185 | 170 | 180 |
+| Hard pose and root velocity | 69 | 64 | 63 | 57 | 64 |
+| Nominal with standard kick | 205 | 194 | 195 | 186 | 185 |
+
+At 100 updates the treatment gained six mild pose recoveries and lost
+ten against the control. On mild combined starts it gained 18 and lost
+eight, and on hard combined starts it gained 12 and lost five. The parent
+still led on every disturbed scenario at both checkpoints. This single-seed
+pilot keeps the parent as the recovery baseline.
+
+The local scripts, checkpoints, and paired comparison report
+`early-stabilization-comparison.json` are under
+`build/p1b-start-factors/`. Use the writable cache settings and the
+preceding pose-only control and parent reports to reproduce the comparison.
+
+```powershell
+python -m build.p1b-start-factors.early_stabilization
+python -m build.p1b-start-factors.audit_stabilization
+python -m build.p1b-start-factors.evaluate_stabilization
+```
+
+### Mild pose-only failure diagnosis
+
+The frozen seed 0 P1a parent reproduced all 256 stage-0 pose-only validation
+trials exactly, including initial poses and velocities, outcomes, and fall
+times. The replay used CUDA, clean observations, mean actions, fixed dynamics,
+and a 20 s scoring horizon. There were 211 recoveries and 45 falls, with zero
+simulation faults or invalid actions.
+
+The diagnostic uses the first 2 s and excludes failure and post-reset frames.
+It measures horizontal distance from the pelvis to the convex hull of the
+projected foot boxes flagged in contact in that control interval. This is a
+geometry proxy for where the feet can support the actor. It uses whole collider
+boxes and the pelvis link position, so it cannot locate the actual contact
+patch or the whole-body center of mass.
+
+| First two seconds | Fell (45) | Recovered (211) |
+|---|---:|---:|
+| Pelvis at least 2 cm outside the hull for 0.2 s continuously | 45 | 7 |
+| Pelvis at least 2 cm outside the hull for 0.4 s continuously | 45 | 0 |
+| Completed a step of at least 5 cm after at least two airborne control samples | 24 | 98 |
+| Any motor reached 95% of its torque cap | 0 | 0 |
+
+The first 0.2 s outside streak ended at a median of 0.55 s among falls,
+whose median failure time was 1.63 s. At 1 s, every trial was still active
+and had foot contact. Median pelvis speed was 0.51 m/s in eventual falls
+and 0.052 m/s in eventual recoveries. Of the 17 falls that maintained at
+least one foot in contact after first contact, 16 lifted a foot and six
+completed a qualifying step. Both knees and elbows approached a joint
+limit in both outcome groups. Peak measured motor torque was 86% of cap
+in falls and 93% in recoveries.
+
+These observations prioritize recovery step timing and placement. A follow-up
+should measure whether a touchdown brings the feet under the moving actor and
+arrests drift, alongside pose-only recovery, nominal quiet standing, and
+standard-kick recovery. The replay is observational and covers one checkpoint
+and one reset difficulty.
+
+Local trace and summary artifacts are under `build/p1b-start-factors/` in
+`parent-pose-dynamics.npz`, `parent-pose-dynamics.json`, and
+`parent-pose-dynamics-aligned.json`. To reproduce them in a fresh output set
+with the parent checkpoint and `parent-stage0.json` available, use the writable
+cache settings and run
+
+```powershell
+python -m build.p1b-start-factors.diagnose
+python -m build.p1b-start-factors.align_diagnostic
+```
+
+### P1b touchdown timing and target reach
+
+The frozen P1a parent replay yielded 171 qualifying touchdowns in the first
+two seconds. The table uses only the first touchdown in each trial. Positive
+placement is ahead of the pelvis along its pre-touchdown horizontal motion,
+estimated over three control intervals. Speed change compares the last
+pre-touchdown speed with the speed 250 ms after contact.
+
+| First touchdown | Recovered | Fell |
+|---|---:|---:|
+| Trials | 98 | 24 |
+| Median time | 0.38 s | 1.04 s |
+| Median signed foot center placement | +7.2 cm (96 trials) | −33.3 cm |
+| Median speed change at +250 ms | −0.088 m/s (98 trials) | +0.023 m/s (17 trials) |
+| Fell before the +250 ms measurement | 0 | 7 |
+
+At pre-touchdown speeds of 0.30–0.60 m/s, median placement was +12.9 cm in
+29 recoveries and −29.9 cm in nine falls. At 0.10–0.30 m/s, both medians
+were ahead of the pelvis by 2–3 cm. These groups differ in pre-touchdown
+state and timing. Of 211 recoveries, 113 had no qualifying step, and their
+median pelvis speed at 1 s was 0.029 m/s.
+
+A second CUDA replay reproduced all 256 outcomes, times and saved
+geometry exactly. Forward kinematics matched the measured Genesis foot
+centers and corners to within 2 μm at the inspected snapshots. At each
+snapshot, the screen held the pelvis pose fixed and sampled 32,768
+configurations within the six leg-joint target ranges, plus endpoints
+and neutral. A candidate counted if the foot box's lowest point was
+within 1 cm of the floor. The knee target range was ±0.045 rad.
+
+With the current mapping, the same 17 of 24 falls with a step had a sampled
+target placing the swing foot center at least 10 cm ahead of the pelvis
+at touchdown and 100 ms earlier.
+Allowing directional offsets increased the sampled median lead at the
+touchdown snapshots from 21.5 to 26.8 cm, and the count stayed at 17/24.
+All 21 falls without a qualifying step had a candidate for at least one
+leg at 0.5 s with the current mapping. These are geometric candidates.
+The screen holds the pelvis fixed and omits the time, stance forces and
+collision constraints involved in making a step.
+
+The motor check used 256 paired 20-second CUDA trials with separate
+diagnostic seeds 3,000,000–3,000,255 and mild pose-only starts. In one
+replay, the frozen policy ran unchanged. In the other, between 0.12 s
+and 0.8 s, a single swing-leg command was eligible when the other foot
+was supporting, the swing foot had been airborne for two control samples,
+and pelvis speed was 0.30–0.65 m/s. The probe selected a target from the
+existing action range with a projected foot center at least 10 cm ahead
+and a lowest box point within 2 cm of the floor. It held that target for
+up to 150 ms, ending on contact or at 0.8 s. The parent controlled the
+rest of the body throughout.
+
+The trigger fired on 43 trials and a candidate was applied in 38.
+Initial poses matched exactly, as did each treated trajectory through
+the last pre-intervention state. The 218 untouched episode records
+matched exactly. Both arms had 37 touchdowns within 250 ms of the
+trigger and 22 touchdowns at least 10 cm ahead. The paired median lead
+increased by 1.8 cm, median touchdown timing was unchanged, and there
+was no improvement in braking over the first 250 ms. Supported
+recovery fell from 198/256 to 195/256, with zero gains and three losses.
+There were no simulator faults or invalid actions.
+
+This short swing-leg intervention can move the landing point. Its
+outcomes leave open whether coordinated stance and swing commands can
+improve recovery. The result did not warrant a touchdown-placement
+reward pilot.
+
+The local reports and scripts are in `build/p1b-start-factors/`.
+`touchdown-analysis.json` contains first and subsequent touchdowns.
+`touchdown-reach.json` includes the resolved joint target bounds and the sampled
+reach per state. `touchdown-motor-preflight.json` contains the paired
+physics outcomes. The scripts run with the writable cache settings.
+
+```powershell
+python -m build.p1b-start-factors.touchdown_analysis
+python -m build.p1b-start-factors.touchdown_capture
+python -m build.p1b-start-factors.touchdown_reach
+python -m build.p1b-start-factors.touchdown_motor_preflight
+```
+
+### P1b stance-leg braking probe
+
+The frozen P1a parent ran on paired, mild pose-only starts for up to 20 s
+on CUDA. The same pose and yaw were used in each arm, with zero initial
+velocity, clean observations, fixed dynamics and mean actions. The
+intervention triggered once per trial between 0.12 s and 0.75 s, when pelvis
+speed was 0.27–0.65 m/s, both feet had made contact since reset and at least
+one was currently in contact. It applied opposite hip and ankle pitch and
+roll offsets to the contacting legs for up to 150 ms, using the initial
+horizontal drift direction in the current pelvis frame. The parent
+supplied the other motor commands. The standard action bounds, motor
+caps and free root applied throughout.
+
+On calibration seeds 3,010,000–3,010,255, the tested gains were −0.12,
+−0.06, +0.06 and +0.12 rad. The signed gains specify the direction and
+maximum magnitude of the joint target offset. The −0.12 rad gain gave
+the largest paired median reduction in pelvis velocity along the initial
+drift after 250 ms (0.033 m/s). Recovery counts were 195/256 for the
+parent and 185, 189, 193 and 187 for the four gains in that order.
+
+The confirmation used seeds 3,020,000–3,020,255 for three arms: the
+parent, the selected stance correction, and the same correction with a
+swing-leg placement command. The swing command could start during the
+150 ms stance window after two airborne samples with the other foot
+supporting. It used the preceding foot placement probe's geometry and
+held the selected target until touchdown or the end of the window.
+
+| Controller | Final-second supported recovery | Gained / lost vs. parent | Paired median difference in drift-direction velocity at 250 ms | Paired median difference in horizontal speed at 250 ms |
+|---|---:|---:|---:|---:|
+| Frozen parent | 198/256 | — | — | — |
+| Stance correction | 191/256 | 1 / 8 | −0.034 m/s | less than 0.001 m/s lower |
+| Stance and swing | 190/256 | 1 / 9 | −0.035 m/s | +0.009 m/s |
+
+The trigger matched on 244 trials, including 55 of the parent's 58
+falls. Most triggers occurred in double support (219/244). The two
+interventions recovered the same one of those 55 falls. The coordinated
+arm issued 108 swing commands and recorded 96 corresponding foot
+contacts within 250 ms of the trigger. All triggered trials were still
+active and supported at 250 ms. Peak measured motor effort during this
+interval was below 80% of the realized caps in all three arms.
+
+The drop in the initial drift component with nearly unchanged or higher
+horizontal speed suggests that the correction redirected motion. Both
+variants lost more recoveries than they gained. Keep the parent as the
+baseline and defer a training reward based on these corrections. The
+probe covers one checkpoint, one reset stage and one class of brief
+motor commands.
+
+Across calibration and confirmation, 2,048 episodes ran without
+simulator faults or invalid actions. Initial states and pre-command
+traces matched exactly within each panel, and untreated trials had
+identical outcome records. The local reports are
+`build/p1b-start-factors/stance-braking-calibration.json` and
+`build/p1b-start-factors/stance-braking-confirmation.json`.
+
+```powershell
+python -m build.p1b-start-factors.stance_braking calibration
+python -m build.p1b-start-factors.stance_braking confirmation
+python -m build.p1b-start-factors.stance_braking_audit
+```
+
+### P1b coordinated motor search
+
+The frozen seed-0 P1a parent fell on 58 of 256 fresh mild pose-only
+starts (diagnostic seeds 3030000–3030255). We selected the first 32 falls
+in seed order and reproduced each fall time across eight copies of
+its initial state on CUDA. All runs used clean fixed dynamics, zero
+initial velocities and mean policy actions.
+
+The search added linearly interpolated offsets to all joint commands
+for the first 0.9 s. Each sequence used four adjustable knots in
+normalized action coordinates and ended at a zero offset. The rig,
+action bounds and motor caps stayed fixed, and the root remained free.
+The search ran 192 three-second candidates per start (24 rounds of
+eight), ranking by survival, then favoring low torso tilt, low pelvis
+speed, foot support during the third second and small offsets.
+The frozen parent supplied all actions after the prefix.
+
+Replaying the eight highest-ranked candidates per start for 20 s
+produced 240 supported recoveries in 256 candidate replays. The candidate
+ranked first on the three-second window recovered on 31 of 32 starts,
+and replaying the other ranks added zero starts to that count. Recovery
+required foot support, tilt below 5 degrees and horizontal pelvis speed
+below 0.1 m/s throughout the final second. There were zero simulator
+faults or invalid actions in the screening, search or full replays.
+At 0.9 s, the median horizontal pelvis speed estimated from consecutive
+poses on the 31 recovered starts was 0.116 m/s with the command offsets
+and 0.485 m/s with the parent alone.
+
+These trajectories show that the current rig can recover from most of
+the selected starts under its existing control limits. Search used
+multiple simulated attempts from each exact initial state. The P1b
+policy still needs to learn an early correction that works on held-out
+starts, and the experiment made no changes to the parent or to P3.
+The local `motor-search.json` report records the checkpoint and seed
+metadata, initial screening and ranked replay outcomes.
+`motor-search-trajectories.npz` stores the candidate offsets, paired
+early poses and actions for each successful start and its full
+recovery trace. In the baseline arrays, only samples before the
+recorded fall belong to the initial episode.
+
+```powershell
+python -m build.p1b-start-factors.motor_search
+python -m build.p1b-start-factors.motor_search_audit
+```
+
+### P1b observation-based imitation pilot
+
+The pilot distilled selected motor-search trajectories into a small network
+added to the frozen seed-0 P1a parent. It used three fresh 256-start panels
+beginning at seeds 4000000, 4000256 and 4000512. In each panel, the first 32
+parent falls in seed order were eligible for motor search. Each start used
+192 three-second search candidates across 24 rounds. The highest-ranked
+of the eight shortlisted sequences that passed the full 20-second
+supported-recovery check supplied the demonstration.
+
+The target was the difference between the corrected command and the parent
+command after clipping, both computed from the same observation. Each
+demonstration recorded all control steps of the 0.9-second correction and
+zero corrections every 0.1 s from handover to 3 s. The first 32 successful
+parent trajectories per panel and 32 nominal trajectories from the panel
+beginning at seed 4100000 supplied zero-correction examples.
+
+The first two panels and the nominal examples trained an MLP with two
+64-unit hidden layers for 1,200 AdamW updates at a learning rate of 0.001.
+Each batch sampled equally from the demonstration and zero-correction
+trajectory groups.
+The third panel was reserved for measuring imitation error, and the number
+of updates was fixed before rollout evaluation. The MLP used the standard
+actor observations, including the previous action. It ran throughout each
+episode without access to the reset seed, a clock or the search trajectory.
+The parent, rig, motor bounds and action-to-target mapping stayed fixed.
+
+The search confirmed 31, 30 and 30 demonstrations in the three panels.
+The fit used 61 recovery trajectories and 96 zero-correction trajectories.
+On the third panel's 0.9-second recovery prefixes, per-action RMSE fell
+from 0.287 with zero correction to 0.180 with the learned correction.
+The same model had RMSE 0.043 on the panel's zero-correction prefixes.
+
+Closed-loop validation compared the frozen parent with the same parent plus
+the learned correction on 256 paired 20-second starts per scenario. The
+primary scenario was mild pose-only recovery. Mild combined pose and
+velocity perturbations, nominal standing and the standard 0.30 m/s kick at
+2 s served as regression checks. Recovery required survival and a final
+second with foot support, tilt below 5 degrees and horizontal pelvis speed
+below 0.1 m/s.
+
+| Scenario | Frozen parent | Parent + learned correction | Paired gains | Paired losses |
+|---|---:|---:|---:|---:|
+| Mild pose only | 211/256 | 208/256 | 5 | 8 |
+| Mild pose and velocity | 190/256 | 188/256 | 10 | 12 |
+| Nominal standing | 256/256 | 256/256 | 0 | 0 |
+| Standard kick | 205/256 | 175/256 | 0 | 30 |
+
+All 2,048 validation episodes ran on CUDA without simulator faults or
+invalid actions. The audit matched parent outcomes and fall times to
+earlier validation reports and verified the trial pairing and disjoint
+seeds. All 30 new kick failures were falls. The imitation fit used a
+single seed and clean fixed dynamics. It improved prediction of the
+demonstrated commands, but recovery declined in the target scenario and
+after kicks. Keep the frozen parent as the P1b and P3 baseline and stop
+this branch before PPO fine-tuning.
+
+The local `imitation-data.pt` stores the demonstrations, seed lists, search
+scores and replay outcomes. `imitation-model.pt` stores the model, fit
+metrics and hashes. The local `imitation-validation.json` records full
+paired outcomes and both controllers' shared starting states.
+
+```powershell
+python -m build.p1b-start-factors.imitation all
+python -m build.p1b-start-factors.imitation_audit
+```
+
+## P1b motor search after learned control
+
+Replay 256 fresh mild pose-only starts (diagnostic seeds 3,040,000–3,040,255)
+with zero initial velocities, clean observations, fixed dynamics and mean
+actions. The frozen P1a parent recovered on 200 starts, the learned
+controller on 203, and handing control from the learner to the parent
+after 0.4 s recovered 206. Paired against the parent throughout, the
+handoff gained 12 recoveries and lost six. Recovery required a full
+20-second rollout with foot support, tilt below 5° and horizontal pelvis
+speed below 0.1 m/s throughout the final second.
+
+Select the first 32 of 50 live handoff failures in seed order. Each
+candidate replays the same learned prefix from the reset pose and checks
+exact joint positions, velocities, actor observations and episode step
+counts at handoff. The zero-correction duplicates also match all baseline
+outcome rows exactly. Search uses the existing 0.9-second motor
+correction, joint target bounds and torque caps, with the frozen parent
+in control after the correction. Each start gets 24 rounds of eight
+candidates scored over three seconds, including the 0.4-second prefix.
+The eight highest-scoring sequences then run the full 20 seconds.
+
+At least one shortlisted sequence recovered 13/32 selected failures and
+the top-ranked sequence recovered 12/32. The learner throughout failed
+on 31 of the 32 selected starts, with 12 of those rescued by search.
+Only one of the selected starts recovered with the parent throughout.
+This is a per-start search result on one diagnostic panel. The earlier
+reset-time search used a different panel, so the two rescue counts do
+not isolate the effect of delaying the correction. The probe completed
+6,144 short and 1,280 full CUDA rollouts without simulator faults or
+invalid actions. The rescue count fell short of the majority required
+for an imitation refit. The frozen parent remains the baseline.
+
+The local `handoff-search.json` records outcomes, scores and artifact
+hashes. The matching `handoff-search.pt` stores the reset and handoff
+states and shortlisted motor sequences.
+
+```powershell
+python -m build.p1b-start-factors.handoff_search
+python -m build.p1b-start-factors.handoff_audit
+```
+
+## P1b matched motor-search timing
+
+Compare the same 32 mild pose-only starts from the handoff search at
+three correction onsets. Start at reset or wait 0.4 seconds under the
+frozen parent or the learned controller. All three conditions use the
+same reset poses, zero initial velocity, clean observations, fixed
+dynamics and mean actions. Use the same search seed and budget of
+24 rounds of eight candidates per start. Each candidate gets three
+seconds of scoring from correction onset, including the 0.9-second
+motor correction and the subsequent return to the frozen parent.
+Joint target bounds and torque caps are the same in all conditions.
+Replay each eight-candidate shortlist for 20 seconds from reset and
+apply the same final-second supported recovery criterion.
+
+| Correction onset | Top-ranked recovery | Any shortlisted recovery | Recovery on the 31 starts where the parent fell |
+| --- | ---: | ---: | ---: |
+| At reset | 29/32 | 29/32 | 28/31 |
+| After 0.4 seconds under the frozen parent | 10/32 | 10/32 | 9/31 |
+| After 0.4 seconds under the learned controller | 13/32 | 13/32 | 12/31 |
+
+Reset-time search recovered every start recovered by either delayed
+search. The learned prefix recovered three more starts than the parent
+prefix, and both prefixes left substantially fewer recoveries than
+starting at reset. This comparison supports prioritizing correction in
+the first 0.4 seconds on these mild starts. The 32 starts were selected
+because the learned-to-parent handoff failed on them, and each sequence
+was optimized per start with a finite search budget. These counts
+measure recovery under that budget and cohort. The frozen parent remains
+the evaluation baseline, and PPO remains paused.
+
+The zero-correction replays reproduce the corresponding reference
+outcomes exactly. Every delayed candidate also checks the physical state,
+actor observations and episode step count at handoff. The probe completed
+18,432 short and 1,792 full CUDA rollouts with zero simulator faults or
+invalid actions. The local
+`matched-motor-search.json` contains per-start results and shortlist
+scores. The companion tensor file stores the two handoff states and the
+shortlisted motor commands. The audit report records the paired counts.
+
+```powershell
+python -m build.p1b-start-factors.matched_motor_search
+python -m build.p1b-start-factors.matched_motor_search_audit
+```
+
+## P1b early learned handoff
+
+On the same 32 mild pose-only starts, apply the imitation controller for
+0.1 or 0.2 seconds, then either hand control directly to the frozen parent
+or search for a 0.9-second motor correction before returning to the parent.
+Keep the reset poses, zero initial velocity, search seed, motor limits,
+24 rounds of eight candidates, and three-second scoring horizon from
+correction onset. Replay each shortlist for 20 seconds from reset and
+score supported recovery over the final second. Before running, require
+at least 24 of the same 29 reset-time successes (80%, rounded up) to
+collect fresh demonstrations and refit.
+
+| Correction onset | Direct handoff | Top-ranked or any shortlisted recovery | Shared with reset-time recoveries |
+| --- | ---: | ---: | ---: |
+| At reset (previous run) | 1/32 | 29/32 | 29/29 |
+| After 0.1 s of learned control | 6/32 | 23/32 | 23/29 |
+| After 0.2 s of learned control | 2/32 | 19/32 | 19/29 |
+| After 0.4 s of learned control (previous run) | 0/32 | 13/32 | 13/29 |
+
+Both early searches gained 17 recoveries over their direct handoff and
+retained every direct-handoff success. The search at 0.1 s recovered
+all 19 starts recovered at 0.2 s, and both recovered all 13 starts
+recovered at 0.4 s. The 0.1 s handoff missed the refit criterion by one
+start. Demonstration collection and PPO stayed paused, with the frozen
+parent as the evaluation baseline. The monotonic decline across these
+timings applies to this selected cohort and search budget. Each
+searched correction was optimized for its specific start.
+
+The probe completed 12,288 short and 1,536 full CUDA rollouts with zero
+simulator faults or invalid actions. Both no-intervention learner
+replays matched their recorded outcomes exactly. Each search candidate
+replayed the learned prefix and matched the physical state, actor
+observation and episode age at handoff. The local `early-handoff.json`
+contains the paired outcomes and `early-handoff.pt` stores the handoff
+states and shortlisted motor commands.
+
+```powershell
+python -m build.p1b-start-factors.early_handoff
+python -m build.p1b-start-factors.early_handoff_audit
+```
+
+## P1b imitation on early learner states
+
+The pilot queried the motor-search teacher at reset and again after 3, 6 and
+9 control steps of the existing learned correction (0, 0.05, 0.10 and 0.15 s).
+It screened 256 fresh mild pose-only starts beginning at seed 4,200,000 and
+selected the first 32 learner falls that were still active at step 9. Each
+query used an uninterrupted replay of the original learner up to that step.
+The search verified the exact physical state, actor observation and episode
+age before testing a correction. Search used 24 rounds of eight candidates,
+three seconds of scoring from the query and a 0.9 s correction followed by
+parent control. The original motor caps and joint target ranges applied.
+
+The first successful finalist in search rank supplied three observation and
+action pairs per query and start, based on the full 20 s supported recovery
+criterion. Search found 29, 28, 23 and 21 recoveries at the four query times,
+yielding 303 labels. The refit mixed these with the original correction
+prefixes and zero-correction examples from successful parent trials.
+The latter included 32 mild pose-only starts and 64 starts each for nominal
+standing and standard kicks. The nominal and kick guard pools started at
+seeds 4,210,000 and 4,210,256. Kick examples included observations sampled
+every control frame in the first half-second after the kick.
+
+A fresh two-layer, 64-unit residual model used 1,200 AdamW updates at
+0.001 with fitting seed 26014. Batches contained 128 early query samples
+and 32 each from the original correction, pose guard, nominal guard and
+kick guard groups. The actor used its current proprioceptive observation
+and the frozen parent's mean action throughout replay. The PPO entry
+criterion was to improve on the parent in mild pose-only recovery and
+match or exceed it in nominal standing and the standard kick.
+
+Each condition used the same 256 held-out validation trials, a 20 s
+horizon, mean actions and clean fixed dynamics on CUDA. A recovery required
+foot support, torso tilt below 5 degrees and horizontal pelvis speed below
+0.1 m/s throughout the final second. Gains and losses compare the refit
+with the parent on the same trials.
+
+| Validation condition | Frozen parent | Original imitation | Early-state refit | Gains / losses |
+|---|---:|---:|---:|---:|
+| Mild pose only | 211/256 | 208/256 | 192/256 | 14 / 33 |
+| Mild pose and velocity | 190/256 | 188/256 | 168/256 | 22 / 44 |
+| Nominal standing | 256/256 | 256/256 | 256/256 | 0 / 0 |
+| Standard kick | 205/256 | 175/256 | 197/256 | 9 / 17 |
+
+The refit passed the nominal gate and missed both disturbance gates.
+It recovered 22 more kick trials in net than the original imitation and
+16 fewer mild pose-only starts. The refit changed both the demonstration
+mix and the observation normalization in one fit, so their individual
+effects remain unmeasured. The frozen parent remains the baseline and PPO
+stayed paused.
+
+The audit verified seed separation, the teacher label selection and exact
+parent replay agreement with the previous validation. The pilot completed
+24,576 short search rollouts and 5,120 full-horizon-capped rollouts with
+zero simulator faults or invalid actions. Local artifacts under
+`build/p1b-start-factors` include `learner-states-data.pt`,
+`learner-states-model.pt`, `learner-states-validation.json` and
+`learner-states-audit.json`.
+
+```powershell
+python -m build.p1b-start-factors.learner_states all
+python -m build.p1b-start-factors.learner_states_audit
+```
+
+### P1b PPO from scratch with varied starts
+
+The pilot compared two fresh seed-0 PPO runs on CUDA. Both used the P1a
+standing reward, 10 s training episodes, and the original P1a seed-0 budget
+of 150 updates with 8,192 environments and 24 control steps per rollout
+(29,491,200 environment steps per branch). Actor and critic parameters and
+Torch CPU and CUDA RNG states matched at initialization. Both started with an
+empty Adam state and used the original adaptive learning rate starting at
+0.001 and action standard deviation starting at 0.6. Training used fixed
+dynamics and clean observations, with no scheduled pushes.
+
+The control always reset to nominal standing. The curriculum mixed 25%
+nominal resets with poses from a collision-screened bank from the first update.
+The initial bank sampled joint offsets within 0.05 rad, root tilt within
+2.5 degrees and zero root velocities. The second bank used 0.10 rad and
+5 degrees, also with zero root velocities. The final planned stage retains that
+bank and adds root velocity perturbations.
+
+Promotion checks after updates 50 and 100 each used a separate 256-trial panel
+from seed 4,300,000 or 4,300,256. A stage required 231 supported recoveries in
+20 s with mean actions to advance. The curriculum recovered on 34/256 trials
+after update 50 and 256/256 after update 100. The larger pose bank took effect
+on subsequent resets during the last 50 updates. The training budget ended
+after that block, with zero initial root velocity throughout training.
+
+Validation used 256 paired starts per condition, seeds 1,000,000–1,000,255,
+with mean actions, fixed dynamics and a 20 s horizon. A recovery required at
+least one foot in contact, torso tilt below 5 degrees and horizontal pelvis
+speed below 0.1 m/s throughout the final second.
+
+| Validation condition | Frozen parent | Nominal-only PPO 50 / 100 / 150 | Curriculum PPO 50 / 100 / 150 |
+|---|---:|---:|---:|
+| Nominal standing | 256 | 0 / 256 / 256 | 0 / 256 / 0 |
+| Mild pose only | 211 | 54 / 200 / 176 | 10 / 224 / 0 |
+| Mild pose and velocity | 190 | 34 / 169 / 150 | 5 / 197 / 0 |
+| Standard kick | 205 | 0 / 146 / 141 | 2 / 183 / 0 |
+
+At update 100, the curriculum gained 28 and lost 15 mild pose-only recoveries
+relative to the frozen parent. With initial velocities added during evaluation,
+it gained 29 and lost 22. It recovered on 37 more kick trials than the matched
+nominal control and 22 fewer than the frozen parent. The 100-update checkpoint
+is worth retaining for clean off-balance starts. The parent stays the overall
+evaluation baseline and P3 remains gated on P1b and P2 qualification.
+
+At update 150 the curriculum survived 241 mild pose-only trials, 219 mild
+pose-and-velocity trials and all 256 nominal starts. None met the quiet,
+supported final-second criterion. All 152 kick survivors exceeded the
+0.1 m/s final-second speed threshold and stayed within the tilt threshold.
+Their median peak horizontal pelvis speed in that second was 0.169 m/s.
+The last 50 updates combined additional training with the move to a larger
+pose bank, so their individual effects remain unmeasured.
+
+The audit verified matching initial parameters and RNG states, the stage
+transitions, disjoint curriculum-check and evaluation seeds, and agreement
+with previous parent outcomes. Training and all 7,680 evaluation rollouts
+had zero reported simulator faults or invalid actions. Local artifacts under
+`build/p1b-from-scratch` include the two branches' checkpoints, stage gate
+reports, `validation.json` and `audit.json`. This was a single-seed clean
+pilot. The formal P1b validation gates remain open.
+
+```powershell
+python -m build.p1b-from-scratch.experiment all
+python -m build.p1b-from-scratch.audit
+```
+
+### P1b continuation with matched pose resets
+
+Both branches resumed the 100-update curriculum checkpoint with the same
+actor, critic, observation normalization, Adam state, saved adaptive learning
+rate and RNG streams. Both started fresh episodes at update 100. The nominal
+reset mask and all 2,078 nominal poses matched, and all initial velocities
+were zero. The small branch retained its collision-screened bank with offsets
+up to 0.05 rad and 2.5 degrees. The larger branch switched to 0.10 rad and
+5 degrees. Both used the same standing reward, 25% nominal resets, fixed
+dynamics, clean observations and no training pushes.
+
+Each branch completed 50 more updates with 8,192 environments and 24 control
+steps per rollout, or 9,830,400 control steps. The only training intervention
+between branches was the reset bank. The original 150-update run had carried
+live episodes across the change in pose bank. This matched comparison used
+fresh resets in both branches to control that difference.
+
+Validation replayed the source, both branches at updates 110, 125 and 150,
+and the original update-150 checkpoint. Each condition used the same 256
+validation starts and a 20 s horizon with mean actions. The final supported
+second required horizontal pelvis speed below 0.1 m/s, torso tilt below
+5 degrees and at least one foot in contact on every control step.
+
+Quiet, supported recoveries out of 256 per condition:
+
+| Validation condition | Source at 100 | Original at 150 | Small offsets 110 / 125 / 150 | Larger offsets 110 / 125 / 150 |
+|---|---:|---:|---:|---:|
+| Nominal standing | 256 | 0 | 256 / 256 / 110 | 256 / 256 / 256 |
+| Mild pose only | 224 | 0 | 222 / 215 / 128 | 226 / 217 / 234 |
+| Mild pose and velocity | 197 | 0 | 202 / 193 / 109 | 201 / 196 / 205 |
+| Standard kick | 183 | 0 | 178 / 160 / 95 | 180 / 147 / 127 |
+
+All nominal trials survived. In the small branch at update 150, the 146
+nominal trials that missed recovery exceeded the speed cutoff for a median
+of one control interval in the final second. All had held a quiet second
+earlier in their rollout. In the original update-150 run, all nominal trials
+missed the speed cutoff for a median of 19 intervals in the final second
+and none had held a quiet second. Neither group hit the tilt or support
+cutoff in the final second. The larger-offset branch kept quiet nominal
+standing at every check, so larger offsets alone cannot account for the
+loss in the original run. The comparison does not isolate the effect of
+carrying live episodes through the stage change.
+
+At update 150, the larger-offset branch gained 11 and lost one mild
+pose-only recovery relative to the source. It gained nine and lost one
+when the starts also included initial velocities. Kick recovery fell
+from 183 to 127, with 56 additional falls and zero newly recovered kicks.
+All 127 kick survivors settled. The original frozen P1a parent recovered
+205 kicks on the same panel and remains the overall baseline. The
+larger-offset update-150 checkpoint is available for clean off-balance
+starts. This was a single-seed continuation and the formal P1b gates
+remain open.
+
+The audit verified zero reported simulator faults or invalid actions
+during training and all 8,192 CUDA evaluation rollouts. It checked the
+actual reset stages, checkpoint hashes, paired initial states, and
+agreement with the previous source and original-run outcomes. Local
+artifacts under `build/p1b-curriculum-continuation` include the
+checkpoints, reset and provenance logs, `validation.json`, nominal
+traces, and `audit.json`.
+
+```powershell
+python -m build.p1b-curriculum-continuation.train_pair both
+python -m build.p1b-curriculum-continuation.validate_pair
+python -m build.p1b-curriculum-continuation.audit
+```
+
+### Curriculum kick regression diagnosis
+
+Replay the 256 standard-kick validation trials from the matched pose-reset
+continuation at updates 100, 110, 125 and 150 of the larger-offset branch.
+Use the same CUDA backend, clean fixed dynamics, mean actions, kick heading
+and 0.30 m/s impulse per unit mass at two seconds. Score the same 20-second
+episodes and final-second supported recovery. Compare the 56 recoveries lost
+between updates 100 and 150 with the 127 recoveries retained across those
+checkpoints.
+
+Two crossover replays exchange the update-100 and update-150 actors just
+before the action for the kick interval. Each replays the original first two
+seconds and verifies the exact positions, velocities, actor observations
+and episode age at the switch. The simulator carries the live state and
+controller history through the boundary. The switch is only a diagnostic.
+
+The trace records end-of-control-interval pelvis velocity, torso tilt,
+foot-collider centers, contact flags and maximum motor torque relative to
+the cap from the last half-second before the kick through two seconds after.
+Post-fall samples and the termination sample are excluded. A qualifying
+touchdown follows at least two airborne contact samples and at least 5 cm
+of horizontal travel from the last contact. Lead measures foot-center
+position relative to the pelvis along the kick direction.
+
+| Policy before kick | Policy at and after kick | All recoveries | Recoveries among the 56 lost trials |
+|---|---|---:|---:|
+| Update 100 | Update 100 | 183/256 | 56/56 |
+| Update 110 | Update 110 | 180/256 | 53/56 |
+| Update 125 | Update 125 | 147/256 | 20/56 |
+| Update 150 | Update 150 | 127/256 | 0/56 |
+| Update 100 | Update 150 | 183/256 | 56/56 |
+| Update 150 | Update 100 | 125/256 | 0/56 |
+
+Every lost recovery at update 150 followed the policy used before the
+kick in the crossover. The update-150 actor recovered exactly the same
+183 trials as update 100 when given its pre-kick rollout. The reverse swap
+caused two additional falls among the previously retained trials. This
+isolates the effect of the pre-kick rollout as a whole on this panel.
+The switch does not isolate a particular joint angle, body velocity or
+contact state.
+
+Of the 56 lost recoveries, 52 were pushes toward the actor's left within
+45 degrees of the lateral axis at reset. At the kick, all 56 had both
+feet in contact at both checkpoints. Median left and right foot centers
+relative to the pelvis along the actor's right axis moved from −7.8 and
++12.5 cm at update 100 to −5.0 and +15.7 cm at update 150. The retained
+trials showed a similar shift. For the lost trials, median velocity in
+the kick direction rose from 0.139 to 0.304 m/s at 250 ms and went from
+−0.077 to +0.219 m/s at one second. All 56 were still active at both
+samples. No lost trial reached 95% of a motor's torque cap or completed
+a qualifying touchdown within the first second in either uninterrupted
+run. The pre-kick lateral stance is a candidate for a controlled test.
+
+Artifacts are in `build/p1b-curriculum-continuation`. The report records the
+checkpoint hashes, outcome rows, cohort membership, direction counts and
+paired motion summaries. The trace and audit are saved separately. The audit
+verified 1,536 clean CUDA replays with zero simulator faults or invalid
+actions. This diagnosis uses one training seed and the existing validation
+panel. No policy training was run.
+
+```powershell
+python -m build.p1b-curriculum-continuation.kick_diagnostic
+python -m build.p1b-curriculum-continuation.kick_diagnostic_audit
+```
+
+### Lateral stance intervention preflight
+
+Test whether the learned standing policies can keep a reciprocal shift of
+the feet relative to the pelvis after a motor adjustment ends. Use frozen
+update-100 and larger-offset update-150 policies, mean actions, fixed
+dynamics and 256 fresh nominal starts (diagnostic seeds 3,050,000–3,050,255).
+Measure foot-collider centers along the actor's right axis at reset. Apply
+equal roll offsets to the two hip targets and opposite roll offsets to the
+ankle targets. Each offset ramps up from 0.5 to 1 s, holds through 2.75 s
+and ramps to zero by 3 s. The existing target bounds and torque caps apply
+throughout, with a free root and no state setting during the rollout.
+
+The calibration tested zero and both signs of 0.02, 0.04, 0.08 and 0.12 rad.
+At both proposed impact times (3.10 s and 3.35 s), an adjustment had to
+move the median foot midpoint at least 1.5 cm toward the other checkpoint
+and close at least half the gap. It also had to keep all trials live and
+in double support, with paired median changes within 1.5 cm in stance width
+and 0.04 m/s in lateral pelvis velocity. The unadjusted midpoint gap was
+2.70 cm and 2.75 cm at those times, respectively.
+
+| Policy and largest offset toward the other stance | Midpoint shift at 3.10 s | Midpoint shift at 3.35 s | Lateral velocity change at 3.10 s |
+|---|---:|---:|---:|
+| Update 100, −0.12 rad hip offset | +2.59 cm | +0.65 cm | +0.062 m/s |
+| Update 150, +0.12 rad hip offset | −1.58 cm | −0.69 cm | −0.052 m/s |
+
+All 4,608 CUDA rollout prefixes had both feet supported and the full
+original episode age at the two measurements. At 100 ms after release,
+the largest offsets also changed lateral velocity beyond the bound.
+By 350 ms, every offset left less than 0.7 cm of shift in the desired
+direction. Neither checkpoint qualified for confirmation, so the reserved
+paired left/right kick and no-kick panel was unused. The motor adjustment
+could create a transient displacement. Its calibration leaves the effect
+of lateral stance on kick recovery unresolved. No PPO updates ran.
+
+The ignored experiment directory stores the full calibration grid in
+`lateral-stance.json`, the per-trial samples in `lateral-stance.npz` and
+the independent gate and provenance check in `lateral-stance-audit.json`.
+
+```powershell
+python -m build.p1b-curriculum-continuation.lateral_stance
+python -m build.p1b-curriculum-continuation.lateral_stance_audit
+```
+
 ## Live standing scene
 
 Open the native Genesis viewer with the humanoid and floor collision shapes.
