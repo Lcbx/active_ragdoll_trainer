@@ -19,6 +19,7 @@ class PushSchedule:
     time_s: tuple[float, float] = (3.0, 8.0)
     impulse_per_mass_mps: tuple[float, float] = (0.1, 0.3)
     push_free_fraction: float = 0.25
+    heading_deg: tuple[float, float] | None = None
 
     def control_steps(self, dt, horizon):
         earliest, latest = self.time_s
@@ -26,6 +27,10 @@ class PushSchedule:
         if not (0 < earliest <= latest < float("inf") and 0 < weakest <= strongest < float("inf")
                 and isfinite(self.push_free_fraction) and 0 <= self.push_free_fraction < 1):
             raise ValueError("pushes require positive ordered times and strengths and a push-free fraction in [0, 1)")
+        if self.heading_deg is not None:
+            lower, upper = self.heading_deg
+            if not (isfinite(lower) and isfinite(upper) and 0 <= upper - lower <= 360):
+                raise ValueError("push headings require finite ordered bounds spanning at most 360 degrees")
         # Compare actual control times so a rounded division cannot exclude an exact boundary.
         first, last = round(earliest / dt), round(latest / dt)
         if first * dt < earliest:

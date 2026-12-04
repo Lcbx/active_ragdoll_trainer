@@ -61,6 +61,7 @@ def test_pushes_use_realized_masses_and_reset_only_selected_slots(genesis_cpu, m
                          push_schedule=PushSchedule((0.05, 0.05), (0.2, 0.2), 0.0))
     env = standing.StandingEnv(cfg, pose_bank_seed=12)
     assert env.contract["task"]["push_schedule"]["impulse_per_mass_mps"] == (0.2, 0.2)
+    assert "heading_deg" not in env.contract["task"]["push_schedule"]
     root_speed = env.robot.get_dofs_velocity(env.root_dofs).reshape(4, 2, 3).norm(dim=2)
     assert (root_speed > 0).all()
     assert env.next_push_step.tolist() == [3] * 4
@@ -85,6 +86,26 @@ def test_pushes_use_realized_masses_and_reset_only_selected_slots(genesis_cpu, m
     env._reset(torch.tensor([0], device=env.device))
     assert env.next_push_step.tolist() == [3, 3, -1, 3]
     torch.testing.assert_close(env.push_impulse_per_mass[1:], retained, rtol=0, atol=0)
+
+
+def test_push_heading_rotates_with_each_reset_yaw(genesis_cpu):
+    from math import pi
+
+    import torch
+
+    from physical_actors.envs.standing import StandingEnv
+
+    schedule = PushSchedule(impulse_per_mass_mps=(0.2, 0.2), heading_deg=(180, 180))
+    env = StandingEnv(StandingConfig(num_envs=2, push_schedule=schedule), initial_yaw=[0, pi / 2])
+    expected = env.previous_action.new_tensor([[0, -0.2, 0], [0.2, 0, 0]])
+    torch.testing.assert_close(env.push_impulse_per_mass, expected, rtol=0, atol=1e-7)
+    assert env.contract["task"]["push_schedule"]["heading_deg"] == (180, 180)
+
+
+@pytest.mark.parametrize("heading", [(225, 135), (0, 361), (float("nan"), 180)])
+def test_push_heading_requires_a_finite_ordered_sector(heading):
+    with pytest.raises(ValueError, match="push headings"):
+        PushSchedule(heading_deg=heading).control_steps(1 / 60, 600)
 
 
 def test_forward_command_updates_at_control_boundary_and_resets_only_selected_slot(genesis_cpu, monkeypatch):
@@ -147,9 +168,9 @@ def test_nominal_push_training_resumes_schedule_and_reports_deliveries(monkeypat
     rng_at_schedule = []
     schedule_pushes = StandingEnv._schedule_pushes
 
-    def capture(env, ids):
+    def capture(env, ids, half_yaw):
         rng_at_schedule.append(env.push_rng.get_state())
-        schedule_pushes(env, ids)
+        schedule_pushes(env, ids, half_yaw)
 
     monkeypatch.setattr(StandingEnv, "_schedule_pushes", capture)
     cfg = StandingConfig(num_envs=2, episode_seconds=2,

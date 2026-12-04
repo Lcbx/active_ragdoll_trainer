@@ -463,6 +463,8 @@ def main():
     parser.add_argument("--push-strength", type=float, nargs=2, metavar=("MIN", "MAX"),
                         help="Horizontal impulse per unit mass in m/s")
     parser.add_argument("--push-free-fraction", type=float, help="Probability of a training episode without a push")
+    parser.add_argument("--push-heading", type=float, nargs=2, metavar=("MIN", "MAX"),
+                        help="Heading in degrees from reset forward toward the actor's left. 180 is backward.")
     parser.add_argument("--observation-noise", action=argparse.BooleanOptionalAction,
                         help="Enable or disable sensor noise, enabled by default for P1b")
     parser.add_argument("--domain-randomization", action=argparse.BooleanOptionalAction,
@@ -496,6 +498,7 @@ def main():
         "time_s": tuple(args.push_time) if args.push_time is not None else None,
         "impulse_per_mass_mps": tuple(args.push_strength) if args.push_strength is not None else None,
         "push_free_fraction": args.push_free_fraction,
+        "heading_deg": tuple(args.push_heading) if args.push_heading is not None else None,
     }.items() if value is not None}
     if push_options and not args.p3:
         parser.error("push options require --p3")

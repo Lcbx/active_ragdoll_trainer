@@ -27,6 +27,7 @@ TRACE_COLUMNS = (
     "joint_limit_fraction", "action_clipped_fraction", "training_quiet", "failed_tilt", "failed_height",
     "failed_contact",
 )
+FOOT_POSITION_COLUMNS = ("left_foot_x_m", "left_foot_y_m", "right_foot_x_m", "right_foot_y_m")
 ANKLE_GAINS = {"kp": 3.0, "kd": 0.15}
 KICK_TIME_S = 2.0
 KICK_IMPULSE_PER_MASS = 0.3
@@ -49,8 +50,8 @@ def kick_heading(seed, yaw):
     return yaw + Random(seed + SPLIT_SIZE).uniform(-pi, pi)
 
 
-def kick_window(env):
-    kick_step = ceil(KICK_TIME_S / env.dt)
+def kick_window(env, time_seconds=None):
+    kick_step = ceil((KICK_TIME_S if time_seconds is None else time_seconds) / env.dt)
     recovery_steps = ceil(RECOVERY_WINDOW_S / env.dt)
     if env.max_episode_length - recovery_steps < kick_step:
         raise ValueError("kick evaluation requires a full post-kick recovery window in control steps")
@@ -136,12 +137,13 @@ def _ankle_feedback(env):
 
 
 def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, track_support=False,
-                  trace=None, trace_columns=TRACE_COLUMNS, live=False):
+                  trace=None, trace_columns=TRACE_COLUMNS, live=False, kick_time_seconds=None,
+                  kick_conditions=None, trace_feet=False):
     """Advance one control interval per iteration and return scored rows on completion."""
     import torch
 
     if kick:
-        kick_step, recovery_steps = kick_window(env)
+        kick_step, recovery_steps = kick_window(env, kick_time_seconds)
         recovery_start = env.max_episode_length - recovery_steps
     elif track_support:
         recovery_steps = ceil(RECOVERY_WINDOW_S / env.dt)
@@ -170,10 +172,15 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
     if kick:
         final_window_peak = zero.new_zeros((env.num_envs, 2))
         # Each link receives its share of the impulse at its center of mass.
-        angles = [kick_heading(seed, yaw) for seed, yaw in trials]
+        if kick_conditions is None:
+            kick_conditions = [(kick_heading(seed, yaw), KICK_IMPULSE_PER_MASS) for seed, yaw in trials]
+        if len(kick_conditions) != env.num_envs:
+            raise ValueError("kick conditions must match the environment batch size")
+        angles, strengths = zip(*kick_conditions, strict=True)
         direction = zero.new_tensor([(cos(angle), sin(angle), 0.) for angle in angles])
+        force_per_mass = zero.new_tensor([strength / env.cfg.physics_dt for strength in strengths])
         link_forces = (direction[:, None] * env.robot.get_links_mass().reshape(-1, env.n_links, 1)
-                       * (KICK_IMPULSE_PER_MASS / env.cfg.physics_dt))
+                       * force_per_mass[:, None, None])
     if track_settling:
         quiet_streak = torch.zeros_like(steps)
         longest_quiet_streak = torch.zeros_like(steps)
@@ -181,7 +188,7 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
     for step_index in range(env.max_episode_length):
         actions = zero if policy is None else policy(obs)
         if kick and step_index == kick_step:
-            ids = active.nonzero(as_tuple=True)[0]
+            ids = (active & (force_per_mass > 0)).nonzero(as_tuple=True)[0]
             if ids.numel():
                 apply_link_forces(env.robot, link_forces[ids], ids)
         obs, _, done, extras = env.step(torch.where(active[:, None], actions, zero), collect_metrics=True,
@@ -196,6 +203,10 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
                 "pelvis_displacement_m": (sample["pelvis_xy_m"] - start_xy).norm(dim=1),
                 "action_clipped_fraction": (actions.abs() > 1).float().mean(dim=1),
             }
+            if trace_feet:
+                # Terminal slots have already been reset. Their foot positions are unavailable.
+                feet_xy = env.robot.get_links_pos(env.feet)[..., :2].masked_fill(done[:, None, None], torch.nan)
+                trace_sample.update(zip(FOOT_POSITION_COLUMNS, feet_xy.flatten(1).unbind(dim=1), strict=True))
             frame = torch.stack([trace_sample[key] for key in trace_columns], dim=1)
             trace[step_index] = torch.where(valid[:, None], frame, torch.nan)
         values = torch.stack([sample[key] for key in METRICS], dim=1)

@@ -123,6 +123,8 @@ class StandingEnv(VecEnv):
                        "push_schedule", "forward_commands", "step_and_stop", "two_step"):
             if not task[option]:
                 del task[option]
+        if cfg.push_schedule is not None and cfg.push_schedule.heading_deg is None:
+            del task["push_schedule"]["heading_deg"]
         self.reward_weights = dict(REWARD_WEIGHTS)
         if cfg.forward_commands:
             self.reward_weights.update(task_module.REWARD_WEIGHTS)
@@ -436,7 +438,7 @@ class StandingEnv(VecEnv):
         self.episode_return[ids] = 0
         self.term_sums[ids] = 0
         if self.push_rng is not None:
-            self._schedule_pushes(ids)
+            self._schedule_pushes(ids, half_yaw)
 
     def _schedule_commands(self, ids, trial_seeds):
         contract = self.contract["locomotion"]
@@ -457,13 +459,16 @@ class StandingEnv(VecEnv):
         self.move_steps[ids] = torch.stack((starts, starts + durations), dim=1)
         self.forward_speed[ids] = speeds
 
-    def _schedule_pushes(self, ids):
+    def _schedule_pushes(self, ids, half_yaw):
         schedule = self.cfg.push_schedule
         draws = torch.rand((ids.numel(), 3), device=self.device, generator=self.push_rng)
         first, last = self.push_steps
         steps = torch.randint(first, last + 1, (ids.numel(),), device=self.device, generator=self.push_rng)
         self.next_push_step[ids] = torch.where(draws[:, 0] >= schedule.push_free_fraction, steps, -1)
         heading = draws[:, 1] * (2 * pi)
+        if schedule.heading_deg is not None:
+            lower, upper = schedule.heading_deg
+            heading = (lower + (upper - lower) * draws[:, 1]) * (pi / 180) + pi / 2 + 2 * half_yaw
         low, high = schedule.impulse_per_mass_mps
         strength = low + (high - low) * draws[:, 2]
         self.push_impulse_per_mass[ids, :2] = torch.stack((heading.cos(), heading.sin()), dim=1) * strength[:, None]

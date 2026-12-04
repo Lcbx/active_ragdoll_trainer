@@ -2456,6 +2456,99 @@ pelvis and leads to sustained support alongside the recovery rate.
 Local scripts and paired per-trial reports are in
 `build/p3/backward-kick-sweep/`.
 
+### P3 paired direction and strength grid
+
+The grid evaluates the frozen P1a parent and the clean-start P1b snapshot at
+update 100. It applies a one-physics-step horizontal, mass-proportional force
+at each link's centre of mass. Directions are 45 degrees apart in the actor's
+heading at reset. The five strengths are 0.20, 0.25, 0.275, 0.30 and 0.35 m/s
+of impulse per unit mass. Pushes occur at 0.10 s or 4 s so the earlier push
+can coincide with initial imbalance and the later push can test a settled
+or still-recovering actor.
+
+Each cell and its push-free control use the same 20 validation seeds.
+Nominal resets use the standing pose and zero velocity. Mild off-balance
+resets use collision-screened poses with joint offsets up to 0.10 rad and
+root tilt up to 5 degrees, plus bounded linear and angular root velocities.
+The evaluation uses clean observations, fixed dynamics, mean actions and
+a 20 s time limit. The final second must meet the tilt, speed and support
+criteria for recovery. The report also records the first full quiet supported
+window after the push and estimated touchdowns with at least two intervals
+airborne and 5 cm of horizontal travel. The step estimate requires a previously
+observed contact and omits the terminal frame, so it can miss some steps.
+
+```powershell
+New-Item -ItemType Directory -Force build/p3/recovery-grid | Out-Null
+python -m physical_actors.eval.push_grid --backend gpu --start quiet --checkpoint build/p1a/seed-0/model_149.pt --output build/p3/recovery-grid/p1a-quiet.json
+python -m physical_actors.eval.push_grid --backend gpu --start off-balance --checkpoint build/p1a/seed-0/model_149.pt --output build/p3/recovery-grid/p1a-off-balance.json
+python -m physical_actors.eval.push_grid --backend gpu --start quiet --checkpoint build/p1b-from-scratch/curriculum/model_99.pt --output build/p3/recovery-grid/p1b-quiet.json
+python -m physical_actors.eval.push_grid --backend gpu --start off-balance --checkpoint build/p1b-from-scratch/curriculum/model_99.pt --output build/p3/recovery-grid/p1b-off-balance.json
+```
+
+The CUDA baseline completed 6,560 rollouts, including 160 push-free
+controls. There were no simulator faults or invalid actions. Poses and
+velocities matched across conditions and checkpoints for each start seed.
+Within each checkpoint and timing, the recorded pre-push trajectories
+matched the push-free controls exactly. Survival and supported recovery
+counts agreed throughout this panel.
+
+| Start and timing | Frozen P1a | Clean-start P1b |
+|---|---|---|
+| Nominal, 0.10 s | Straight-back pushes recovered 0/20 at every tested strength. At 0.25 m/s, back-left and back-right recovered 1/20 and 2/20. | All eight directions recovered 20/20 at 0.20 m/s. Forward recovered 0/20 from 0.25 m/s onward. |
+| Nominal, 4 s | Every direction reached 16/20 through 0.275 m/s. At 0.30 m/s, back and back-left dropped to 0/20 and the other directions stayed at 20/20. | All directions recovered 20/20 at 0.20 m/s. Forward dropped to 0/20 at 0.25 m/s. At 0.30 m/s, forward-left also recovered 0/20 and all other directions recovered 20/20. |
+| Off-balance, 0.10 s | All 20 reached the push. Recovery ranged from 9/20 to 15/20 across directions at 0.20 m/s, with some early forward pushes helping relative to the push-free controls. | All 20 reached the push. Recovery ranged from 10/20 to 12/20 across directions at 0.20 m/s. |
+| Off-balance, 4 s | 11/20 reached the push and all 11 were quiet immediately beforehand. At 0.30 m/s, 4 of those 11 recovered from straight back, versus 11 from the left and 10 from the right. | 12/20 reached the push and all 12 were quiet immediately beforehand. At 0.25 m/s, none of those 12 recovered from forward and 7 recovered from forward-left. The other six directions recovered all 12. |
+
+Both checkpoints recovered on all 20 nominal push-free trials. The
+off-balance push-free controls recovered on 11/20 and 12/20 for P1a and P1b.
+No nominal start had reached quiet support by the 0.10 s push. At 4 s, all
+nominal starts were quiet just before the push. Thus the first timing tests
+the initial transient even on a nominal reset.
+
+The late pushes expose different weak directions for the two checkpoints.
+The early off-balance results and push-free falls also show why recovery
+after a push and recovery of the initial state need separate measurements.
+The 20-seed cells locate training stimuli for P3. A phase gate still needs
+a predeclared band and independent held-out confirmation. Per-trial
+reports, direction tables and paired gain/loss counts are in
+`build/p3/recovery-grid/`.
+
+#### P3 rear-sector training pilot
+
+The pilot compared frozen P1a with two actor warm starts from its
+`model_149.pt`. The two PPO runs used fresh critics and optimizers, the
+same seed, a fixed learning rate, and one quarter of P1a's saved action
+standard deviation. Each ran 50 updates (2,457,600 environment steps,
+about 11.4 simulated actor-hours) with a 10-second episode limit and an
+equal mix of neutral and stage-0 off-balance starts. Observation noise and
+dynamics randomization were disabled. The push branch scheduled one
+0.25–0.30 m/s impulse in the rear 90 degrees between 3.75 and 4.25 seconds
+in 75% of episodes. The schedule uses elapsed time and can deliver a push
+while an actor is still settling.
+
+```powershell
+$root = 'build/p3/settled-backward-pilot'
+$parent = 'build/p1a/seed-0/model_149.pt'
+$common = @('--backend', 'gpu', '--seed', '41', '--envs', '2048', '--iterations', '50',
+    '--steps', '24', '--episode-seconds', '10', '--p1b', '--nominal-start-fraction', '0.5',
+    '--no-observation-noise', '--no-domain-randomization', '--learning-rate', '0.00001',
+    '--schedule', 'fixed', '--warm-start', $parent, '--warm-start-action-std-scale', '0.25')
+python -m physical_actors.train.standing "$root/control" @common
+python -m physical_actors.train.standing "$root/push" @common --p3 --push-time 3.75 4.25 --push-heading 135 225 --push-strength 0.25 0.30 --push-free-fraction 0.25
+$checkpoints = @{parent = $parent; control = "$root/control/model_49.pt"; push = "$root/push/model_49.pt"}
+foreach ($branch in $checkpoints.Keys) {
+    foreach ($start in 'quiet', 'off-balance') {
+        python -m physical_actors.eval.push_grid --backend gpu --split test --checkpoint $checkpoints[$branch] --start $start --directions back-left back back-right --strengths 0.25 0.275 0.30 --seeds-per-cell 64 --output "$root/$branch-$start.json"
+    }
+}
+```
+
+The panel uses 64 paired, held-out starts per cell and 20-second mean-action
+replay. The primary band is 0.25 and 0.275 m/s in each rear direction from
+nominal starts at four seconds. The advance criterion is at least 52/64
+quiet-before-push and supported recoveries in each of the six cells. The
+0.30 m/s cells, pushes at 0.10 seconds and off-balance starts probe transfer.
+
 #### Train recovery from varied starts and pushes
 
 `--p1b` trains from collision-screened poses with varied joint angles and
@@ -2471,6 +2564,9 @@ receives proprioception and contact observations. The push schedule and its
 random generator state are saved for training resume. `--push-time EARLIEST LATEST`
 includes control boundaries within that interval and requires at least one.
 Each P3 run records the count of pushes delivered in `outcome.json`.
+`--push-heading MIN MAX` limits the direction in degrees relative to the
+actor's reset forward heading, increasing toward the actor's left. The range
+`135 225` covers the rear sector from back-left through back-right.
 
 The following matched commands train for 4,915,200 environment steps per
 branch. Both warm-start the same actor at a quarter of the saved exploration
