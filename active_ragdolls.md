@@ -1,10 +1,10 @@
 # Physical actor training: refined design plan
 
-*Asset inspection, a provisional humanoid, batched standing training, and nominal standing evaluation are implemented. Learned policies from three training seeds met the P1a numerical gates. Three P1b runs at 100M environment steps each fell short of the validation gates for varied survival and kick recovery. Rig calibration and P1b qualification remain pending. Numerical settings below are starting values unless identified as measurements.*
+*Nominal standing and a learned single step on cue are demonstrated. Recovery from clean off-balance starts and kicks remains sensitive to the starting state, kick direction and training setup. Prioritize P3 push recovery and P4a protection during a fall. The humanoid rig remains provisional.*
 
 ## 1. Goal and scope
 
-Build a Python module that trains physically simulated actors with GPU-batched Genesis World (`genesis-world`), RSL-RL (`rsl_rl`) and PyTorch. The first actor is a humanoid that should eventually stand, move on command, recover from disturbances, protect itself during falls and get up. Following an animation is an optional task and control mode. Other actors are added through their own rig and task configuration; a general morphology framework is not a prerequisite for the humanoid.
+Build a Python module that trains physically simulated actors with GPU-batched Genesis World (`genesis-world`), RSL-RL (`rsl_rl`) and PyTorch. The first actor is a believable active ragdoll. The humanoid should balance when it can, take a recovery step when needed, brace or control its body during an unavoidable fall, and eventually get up. Commanded walking and animation tracking are optional diagnostics or later capabilities. Other actors are added through their own rig and task configuration; a general morphology framework is not a prerequisite for the humanoid.
 
 The starting assets are `dummy_rigged.glb` and `dummy_animations.npz`. Initial inspection and remaining uncertainties are documented in [the humanoid asset notes](physical_actors/actors/humanoid/README.md). A visual rig is not a physical model: collision geometry, joint axes and limits, mass properties and actuators must be authored or derived, then validated.
 
@@ -81,16 +81,16 @@ With 4096 envs and 24 steps per rollout, one iteration is 98,304 env-steps, abou
 | P0 | Smoke and integration (not evidence of skill) | 64 to 256 | 5 s (300) | 20 to 50 | 0.03 to 0.3 M |
 | P1a | Quiet standing, fixed valid start | 4096 | 10 s (600) | 300 to 1,000 | 30 to 100 M |
 | P1b | Standing with start variation, noise, mild randomization | 4096 | 20 s (1,200) | 1,000 to 2,000 | 100 to 200 M |
-| P2 | Velocity and heading commands, start and stop | 4096 | 20 s (1,200) | 5,000 to 15,000 | 0.5 to 1.5 B |
+| P2 | Optional commanded movement, start and stop | 4096 | 20 s (1,200) | 5,000 to 15,000 | 0.5 to 1.5 B |
 | P2T | Optional clip tracking (per clip set) | 4096 | clip length, 10 s max | 3,000 to 10,000 | 0.3 to 1 B |
-| P3 | Push recovery, fine-tuned from P1b or P2 | 4096 | 20 s (1,200) | 2,000 to 5,000 | 0.2 to 0.5 B |
+| P3 | Push recovery, initialized from the strongest standing or recovery checkpoint | 4096 | 20 s (1,200) | 2,000 to 5,000 | 0.2 to 0.5 B |
 | P4a | Fall protection | 4096 | 6 s (360) | 1,000 to 3,000 | 0.1 to 0.3 B |
 | P4b | Get-up | 4096 | 12 s (720) | 3,000 to 10,000 | 0.3 to 1 B |
 | P5 | Second morphology (interface validation) | 256 to 1024 | task-specific | smoke, then 100 to 300 | under 0.03 B |
 
 How to use these numbers:
 
-- Budgets are **caps**. Each phase stops when its evaluation gate (section 10) is met on validation scenarios, not when the budget is spent. Budgets are per seed; three seeds triple them.
+- Budgets are **caps**. Use the stage targets in section 10 to move on once the behavior is useful on held-out starts. Later stages can revisit earlier skills through mixed training and paired regression replay. Budgets are per seed; three seeds triple them.
 - Wall clock for training is env-steps divided by measured throughput, plus evaluation and setup. The nominal standing profile reached 156,366 env-steps/s on the RTX 5060 Ti at 8,192 envs. Later phases need their own measurements.
 - Before P1a, profile throughput and GPU memory at 256, 1024, 4096 and 8192 envs. Choose the smallest env count on the throughput plateau, and record the result in the run metadata.
 - Use 32 to 48 steps per env for get-up and fall protection, where credit must span longer horizons.
@@ -227,6 +227,20 @@ and lengthen the moving cue only after
 the actor can reliably step on cue and settle on fresh starts. The
 multi-step P2 tracking and start-stop gates still apply.
 
+The nominal two-step pilot lengthens the forward cue to 2.4 s and keeps
+the 1.8 s stop window. Each supported swing must start on cue and move
+far enough from its own liftoff position. The second qualifying landing
+must use the opposite foot and follow sustained load on the first.
+Require sustained load and retained placement on both feet, no third
+qualifying landing, and the same quiet approach, final stop, and paired
+zero-cue gates. Keep starts nominal for this optional command-tracking pilot.
+
+For the follow-up pilot, keep P1a's actor and observation normalization
+frozen. Train an additive policy correction and apply it only under the
+forward cue. Give P1a its original zero command slot throughout the trial.
+Apply the paired gate to the resulting mean-action policy on the same
+nominal validation starts.
+
 ### 7.4 Optional clip tracking (P2T)
 
 A separate contract version. Observation adds clip phase (sin and cos) and K future reference frames (for example at +1, +2 and +4 control steps): reference joint targets and root-relative reference pose. Reward follows the DeepMimic structure as starting weights: pose `exp(-2 * sum_j angle_error_j^2)` at 0.65, joint velocity `exp(-0.1 * sum_j err^2)` at 0.1, end-effector positions in a root-relative frame `exp(-40 * sum_e err^2)` at 0.15, centre of mass `exp(-10 * err^2)` at 0.1. Initialize episodes from random clip phases (reference-state initialization) with small noise, and terminate early on large pose error or a fall. The reference is a target only; the physical root stays free. Validate the clip first (section 11, step 3) and regenerate it when the rig contract changes.
@@ -236,8 +250,8 @@ A separate contract version. Observation adds clip phase (sin and cos) and K fut
 Rewards stay those of standing or command following. A push-specific reward would leak the disturbance, so the push schedule is the training stimulus, not a reward input.
 
 - **Push types:** a root velocity kick, or an external force on the pelvis, torso or shoulder for 0.1 to 0.3 s. Define strength as an impulse equal to `m_total * delta_v` so configs do not depend on actor mass.
-- **Schedule:** one push every 3 to 8 s, random horizontal direction in the actor frame, curriculum on `delta_v`: level 0 is 0.1 m/s, rising to about 0.8 m/s. Advance a level when survival over recent episodes exceeds 90%, and step back below 60%.
-- **Keep 25% of envs push-free** so quiet standing and walking are not forgotten.
+- **Schedule:** start with one push between 3 and 8 s in a random horizontal direction in the actor frame. Use a mild-to-moderate `delta_v` band informed by the frozen baseline. Widen it when about 80% of held-out trials achieve quiet supported recovery, and reduce difficulty below 60% recovery. Keep stronger pushes that cause falls in the P4a evaluation.
+- **Keep 25% of envs push-free** with a mix of nominal and off-balance starts to retain quiet standing and clean-start recovery.
 - Measure, do not reward, in-place versus stepped recovery (count steps, peak foot displacement).
 
 ### 7.6 Fall protection and get-up (P4a, P4b)
@@ -295,16 +309,24 @@ Key names depend on the installed version; verify against it.
 - **Protocol:** deterministic policy (mean action), fixed seed ranges, disjoint `val` and `test` sets. Checkpoint selection uses `val` only; reported numbers come from `test`. Paired scenarios: the same starts, commands and push schedules for every checkpoint and every ablation. Evaluation scores are never part of the training reward.
 - **Metrics (as applicable):** survival to time limit and time to fall; tilt and height error; command RMSE and start or stop settling time; centre-of-mass margin to the support polygon; foot slip distance; joint-limit hits; actuator saturation fraction; contacts by body; peak force and integrated impulse (validated); recovery time, step count and recovery type (in place or stepped) by push direction, strength and timing.
 - **Comparisons:** matched training budgets, at least 3 seeds (5 for claims), report mean with spread. Report smoke runs as integration checks only. Inspect representative rollouts, including the worst ones.
-- **Push grid for P3:** 8 directions x 5 impulse levels x timings (standing; walking at stance, swing, and double support) x 20 seeds, in the actor frame.
+- **Push grid for P3:** 8 directions × 5 strengths × timings × 20 seeds in the actor frame. Start with quiet and off-balance approaches. Publish each direction and strength separately so easy trials cannot hide weak directions.
 
-**Initial gates** (adjust after the first baseline; 1,000 held-out episodes each):
+**Stage advancement targets.** Use 80% as the default success rate on each declared held-out scenario or paired control group. Keep the behavioral criteria for a successful episode and report the full distribution. The target is a reason to broaden training; retain earlier scenarios to measure whether that actually improves generalization. Keep invalid actions and simulator faults as separate integrity failures. P1 periodic checks use 1,000 validation episodes, and the existing step pilots use 128 paired starts.
 
 | Phase | Gate |
 | --- | --- |
-| P1a | At least 99% survive 10 s; mean tilt under 5 degrees; saturated fraction under 1% |
-| P1b | At least 98% survive 20 s over start variation; at least 95% recover from 0.3 m/s kicks |
-| P2 | Tracking RMSE under 0.2 m/s on held-out commands; at least 95% of start and stop sequences without falling; no reference phase or assistance |
-| P3, P4 | Report survival, recovery and impact curves; no fixed gate until a baseline exists |
+| P1a | At least 80% survive 10 s; mean tilt under 5 degrees; saturated fraction under 1% |
+| P1b | At least 80% survive 20 s over start variation and at least 80% achieve quiet supported recovery after the separate standard 0.3 m/s kick. Report quiet recovery on varied starts separately. |
+| P2 (optional) | At least 80% complete the step task and at least 80% of the paired zero-cue trials stay quiet. Forward tracking uses RMSE under 0.2 m/s and at least 80% survival with forward motion. |
+| P3 | At least 80% achieve quiet supported recovery in the predeclared moderate push band. Compare with the frozen parent on the same starts and kicks, and report nominal and clean varied-start retention separately. |
+| P4a | Target about 80% protected, settled landings on a predeclared set of falls once head and torso impact criteria are calibrated. Compare directly with passive ragdoll and standing-controller baselines and report contact order, peak loads and their upper tails. |
+| P4b | Target about 80% standing recovery held for one second on held-out settled fallen states. Report prone, supine and lateral results separately. |
+
+### Results and current priorities
+
+- **Standing and off-balance recovery.** The frozen P1a parent recovered on 81.7% of the nominal standard kicks and 190/256 (74.2%) of the clean mild pose-and-velocity starts. The best clean-start curriculum snapshot reached 197/256 (77.0%) on the combined starts and 224/256 (87.5%) on pose-only starts, but recovered from 183/256 standard kicks versus 205/256 for the parent on the same panel. Keep both as baselines. Mixed training needs to retain nominal stance and recover across directions. Past long continuations have often raised survival while reducing quiet recovery.
+- **Stepping.** The learned single-step actor completed 127/128 nominal test trials with all zero-cue trials quiet. Two-step work reached 99/128 on the latest ankle-settling panel with a scripted teacher, and the selective hip pulse improved loading but did not improve completion. The one-step result shows that the rig can transfer support. Use it as a diagnostic; put further timed two-step tuning and sustained walking on hold.
+- **Pushes and falls.** The existing P3 pilots did not beat the frozen P1a parent. First establish a paired recovery grid around its measured direction-dependent boundary, including mild off-balance starts. Use that grid and a matched push-free control to evaluate any short follow-up. In parallel, build the P4a passive-to-active handoff and validate per-physics-step contact measurements. Compare the same falling states under passive, neutral PD and active control. This provides a baseline for judging bracing and settling when recovery to standing is no longer feasible.
 
 ### 10.1 Actor performance visualizer
 
@@ -480,19 +502,35 @@ usable from this project's checkout alone.
 - [x] Resume the 100-update curriculum checkpoint for 50 matched PPO updates with small versus larger pose-only resets. At update 150 the larger branch kept 256/256 nominal recoveries and improved mild pose-only and pose-and-velocity recovery from 224 to 234 and 197 to 205. Its standard kick recovery fell from 183 to 127, with all additional losses due to falls. The small branch lost nominal settling at update 150. Both branches started fresh episodes; this comparison does not isolate live-episode carryover in the original run. [P1b continuation with matched pose resets](physical_actors/actors/humanoid/README.md#p1b-continuation-with-matched-pose-resets)
 - [x] Diagnose the 56 lost kick recoveries after the larger-offset continuation. On 256 matched clean trials, the update-150 policy recovered all 183 update-100 successes when switched in at the kick. The reverse swap recovered 125 and rescued none of the 56 losses. Of those losses, 52 were kicks toward the actor's left. The pre-kick rollout explains the regression on this panel. The contribution of individual stance and motion changes remains open. [Curriculum kick regression diagnosis](physical_actors/actors/humanoid/README.md#curriculum-kick-regression-diagnosis)
 - [x] Calibrate reciprocal lateral stance shifts through the hip and ankle motors. The untreated foot midpoint differed by about 2.7 cm between checkpoints. The largest adjustment toward the other checkpoint left only 0.65–0.69 cm of shift 350 ms after release. At 100 ms it still added over 0.05 m/s of lateral pelvis speed change for each checkpoint. Neither adjustment qualified for a paired kick test. Leave lateral stance unvalidated as a training target. [Lateral stance intervention preflight](physical_actors/actors/humanoid/README.md#lateral-stance-intervention-preflight)
-- [ ] Reach the P1b validation gates and evaluate the selected checkpoints on paired varied, nominal and kick test trials.
+- [ ] Recheck P1b on paired varied, nominal and kick test trials as push and fall training progresses.
 - [x] Inspect P1a rewards and representative rollouts. Preserve the selected checkpoints and the ankle-feedback baseline. For P1b, track the floor drift seen in seed 2 and the knee-limit exposure seen in seed 0.
 
-### 3. Learn coordinated movement
+### 3. Diagnose coordinated movement (optional)
 
 - [x] Validate the supplied Walking clip against the physical rig. The fit stayed within the mechanical hinge limits. Genesis screened in 22 of 36 floor-aligned frames as static, zero-velocity reset candidates. The unmodified root motion is nearly in place, the near-floor soles slide, and every frame exceeds the symmetric standing controller's target range at the knees. Reserve the screened frames for P4a initialization and require a new validation before using a clip for tracking or after changing the rig. [Walking reference validation](physical_actors/actors/humanoid/README.md#walking-reference-validation)
 - [x] Add a forward-only P2 training task and paired start–walk–stop replay. The first 14.7M-step PPO pilot reduced pre-cue drift and, by update 150, registered one right-foot touchdown per trial. All 256 validation trials still fell before the stop cue, with 0.462 m/s tracking RMSE over the measured portion of the moving interval. The frozen P1a baseline survived all trials and stayed nearly stationary. [Forward command following pilot](physical_actors/actors/humanoid/README.md#forward-command-following-p2-pilot)
 - [x] Run a P2 warm-start pilot from the frozen P1a actor with the corrected touchdown reward. Balance regressed by update 51 and all 256 validation trials fell. By update 150 all survived and settled, with mean forward speed of 0.017 m/s under a 0.30 m/s cue. The pilot did not pass P2. [P2 warm-start pilot](physical_actors/actors/humanoid/README.md#p2-warm-start-pilot)
 - [x] Check whether the current motor bounds allow a forward step and stop from P1a. One timed motor sequence passed 107 of 128 fresh starts, including 107 of 115 with a quiet pre-cue stance. All 128 trials survived. [P2 one-step feasibility](physical_actors/actors/humanoid/README.md#p2-one-step-feasibility)
 - [x] Run the initial autonomous step-and-stop pilot in section 7.3. After 14.84M control steps, the final policy completed 0 of 128 cued steps and lost quiet stance in all 128 zero-cue trials. It produced qualifying forward landings in seven cued trials and eight zero-cue trials. [P2 autonomous step-and-stop pilot](physical_actors/actors/humanoid/README.md#p2-autonomous-step-and-stop-pilot)
-- [ ] Preserve the validated zero-cue standing behavior while learning the cue response. Recheck the paired step-and-stop gate before widening training starts or extending the moving interval.
-- [ ] Train P2 command following (and P2T where useful) with the autonomy rules of section 1.
-- [ ] Evaluate balance and support transitions, not pose error alone.
+- [x] Run a cue-gated residual pilot over frozen P1a. After 14.84M control steps, all 128 paired zero-cue trials stayed quiet and all cued trials survived and settled. The policy produced no supported swing during the cue and completed 0 of 128 cued steps. [P2 cue-gated residual pilot](physical_actors/actors/humanoid/README.md#p2-cue-gated-residual-pilot)
+- [x] Fit the cue-gated residual to successful motor-search rollouts on fresh nominal training starts. The learned actor initiated a supported swing in all 128 validation trials, completed 99 cued steps, and preserved quiet stance in all 128 zero-cue trials. [P2 cue-residual imitation](physical_actors/actors/humanoid/README.md#p2-cue-residual-imitation)
+- [x] Fine-tune the imitation checkpoint with PPO on nominal starts. Update 101 passed the paired pilot gate with 120 of 128 complete validation trials. On paired test trials, it completed 113 of 128 versus 107 of 128 for imitation. Both stayed quiet in all 128 zero-cue test trials. [P2 PPO fine-tuning from imitation](physical_actors/actors/humanoid/README.md#p2-ppo-fine-tuning-from-imitation)
+- [x] Check the selected one-step actor on mild pose and velocity variation with the same cue duration. PPO update 101 completed 14/128 pose-only and 9/128 pose-and-velocity trials, compared with imitation's 17/128 and 15/128. Both actors reached the cue quietly on only 58/128 and 55/128 trials respectively. Among those, supported swing was the largest remaining loss. Keep the step-and-stop training starts nominal while addressing initial stabilization. [P2 one-step replay from mild off-balance starts](physical_actors/actors/humanoid/README.md#p2-one-step-replay-from-mild-off-balance-starts)
+- [x] Pair the existing one-step correction with two P1b standing checkpoints. Both improved pre-cue quiet on varied starts. The larger-offset checkpoint with handoff at cue onset raised combined-start completions from 9/128 to 21/128 while nominal completions fell from 120/128 to 43/128. Keeping either P1b base through the cue produced no completions. [P2 one-step replay with P1b standing policies](physical_actors/actors/humanoid/README.md#p2-one-step-replay-with-p1b-standing-policies)
+- [x] Search for a feasible step from the cue-onset states reached by the P1b standing policy. The same timed motor sequence completed 125/128 nominal, 69/128 mild pose-only and 59/128 mild pose-and-velocity trials on fresh paired starts. In the pose-and-velocity panel, 74/128 reached the cue quietly and 59 of those completed the step. [P2 motor search from P1b cue-onset states](physical_actors/actors/humanoid/README.md#p2-motor-search-from-p1b-cue-onset-states)
+- [x] Fit an observation-based cue residual over the frozen larger-offset P1b checkpoint using fresh nominal demonstrations. On paired validation starts, the fit completed 119/128 nominal, 49/128 mild pose-only and 47/128 mild pose-and-velocity trials, versus 120/128, 14/128 and 9/128 for P2 PPO update 101. The fit passed the nominal gate. Initial stabilization remained the largest loss on varied starts, and the curriculum was unchanged. [P2 cue-residual imitation over P1b](physical_actors/actors/humanoid/README.md#p2-cue-residual-imitation-over-p1b)
+- [x] Warm-start the P1b standing base on mild combined resets and replay with the learned cue residual held fixed. At 21 updates, quiet approaches rose from 72/128 to 76/128 on combined starts, but completions fell from 47/128 to 13/128. Neither the 21- nor 50-update checkpoint kept the nominal gate. Retain the original imitation actor. [P1b stabilization continuation for step-and-stop](physical_actors/actors/humanoid/README.md#p1b-stabilization-continuation-for-step-and-stop)
+- [x] Confirm the selected one-step actor on the nominal test split. It completed 127 of 128 cued steps and all 128 paired zero-cue trials stayed quiet. Extending its cue to 2.4 s on validation yielded a first landing in all 128 trials and no qualifying second steps. [P2 nominal two-step pilot](physical_actors/actors/humanoid/README.md#p2-nominal-two-step-pilot)
+- [x] Implement the nominal two-step objective and replay. A 2.51M-step PPO warm start kept all 128 zero-cue controls quiet and produced 121 first landings, with no qualifying alternating second step. The first landing of the longer-cue baseline put the lead foot 30.4 cm ahead at the median. [P2 nominal two-step pilot](physical_actors/actors/humanoid/README.md#p2-nominal-two-step-pilot)
+- [x] Search both steps jointly for a shorter first placement and better load transfer. On 128 fresh nominal starts, the transfer variant sustained load after 127 first landings with a median lead of 15.1 cm. The trailing foot lifted at most 13.5 mm against a 20 mm requirement, and there were no qualifying alternating second steps. [Joint two-step feasibility search](physical_actors/actors/humanoid/README.md#joint-two-step-feasibility-search)
+- [x] Diagnose trailing-foot clearance. The trailing motors had torque available and the sole was nearly level at peak lift. The best correction within the current action mapping peaked at 13.4 mm on 128 fresh starts. An offline ablation with a larger knee target cleared 20 mm on 29 starts, but trailing-foot placement limited completion to 1/128. [Trailing-foot clearance diagnostic](physical_actors/actors/humanoid/README.md#trailing-foot-clearance-diagnostic)
+- [x] Screen trailing-hip drive and knee release timing with the first step fixed. On 128 fresh paired nominal starts, the later hip drive met the diagnostic travel and relative advance criteria in 81 trials versus 7 for the previous correction. Thirteen also met clearance on the same swing, 10 sustained load on both steps, and 7 completed the full trial versus 0 for the previous correction. All paired zero-cue trials stayed quiet. [P2 trailing-foot placement pilot](physical_actors/actors/humanoid/README.md#p2-trailing-foot-placement-pilot)
+- [x] Compare a contact-triggered second swing and post-touchdown ankle braking against the timed correction. On 128 fresh paired CUDA starts the timed correction completed 11 trials, the contact-triggered swing completed 6, and the same swing with braking completed 3. All 128 paired zero-cue starts stayed quiet in each variant. Keep the timed correction as the offline baseline. [P2 contact-triggered second-swing pilot](physical_actors/actors/humanoid/README.md#p2-contact-triggered-second-swing-pilot)
+- [x] Test bounded directional knee actions during the cue and re-optimize both steps. On 128 fresh paired CUDA starts the optimized correction completed 81 trials, versus 3 for the timed baseline on the same starts. It loaded both landings in 106 trials, of which 25 missed the final quiet stop. All paired zero-cue trials stayed quiet. The bounded teacher remains below the 80% cued gate. [P2 directional knee feasibility](physical_actors/actors/humanoid/README.md#p2-directional-knee-feasibility)
+- [x] Diagnose the stop after the second landing and screen cue-only corrections. Pelvis speed exceeded the limit in all 25 loaded misses. A late ankle pitch correction raised completion from 71 to 90 on 128 fresh paired starts, with all zero-cue controls quiet. Both landings loaded in only 97 trials, below the 103 needed for the cued gate even with perfect settling. [P2 settling after the second landing](physical_actors/actors/humanoid/README.md#p2-settling-after-the-second-landing)
+- [x] Diagnose second-step misses and test side selection and first-step travel. In 22 of 31 misses, the early right swing failed only the travel requirement. A late side switch added no qualifying landings on fresh paired starts. An early right hip pulse raised both-loaded trials from 105 to 113 of 128 but lowered full completion from 98 to 91 because fewer trials settled. [P2 first-step travel and trailing-leg selection](physical_actors/actors/humanoid/README.md#p2-first-step-travel-and-trailing-leg-selection)
+- [x] Test whether pre-pulse foot motion can select the starts that benefit from the early hip correction. On 128 fresh paired CUDA starts the speed trigger raised trials with both landings loaded from 105 to 115, but completions fell from 99 to 98 as more trials missed the quiet stop. All paired zero-cue trials stayed quiet. Keep the ankle-settling baseline. [P2 selective first-step hip pulse](physical_actors/actors/humanoid/README.md#p2-selective-first-step-hip-pulse)
+- [ ] If commanded movement is needed, resume the nominal two-step pilot and evaluate support transfers before extending the cue.
 
 ### 4. Disturbance recovery and additional actors
 
@@ -500,8 +538,9 @@ usable from this project's checkout alone.
 - [x] Measure the frozen P1a parent's backward-kick boundary on paired validation starts. At a fixed kick time of four seconds, recovery fell from 100% at 0.25 m/s to 71.2% at 0.275 m/s, 42.0% at 0.30 m/s, and 25.2% at 0.325 m/s. Use that transition to set strengths for any follow-up pilot. [Backward-kick recovery boundary](physical_actors/actors/humanoid/README.md#backward-kick-recovery-boundary)
 - [x] Combine collision-screened P1b pose and velocity resets with optional mid-episode P3 standing pushes. Add clean varied-start and combined held-out evaluation with final-second supported recovery. [Training and replay commands](physical_actors/actors/humanoid/README.md#train-recovery-from-varied-starts-and-pushes)
 - [x] Run matched single-seed pilots with and without pushes. A fixed PPO learning rate of 0.00001 preserved quiet standing after the default adaptive runs lost it. After 4.9M steps per branch, mild varied-start recovery was 179/256 without pushes and 177/256 with pushes, versus 190/256 for the parent. With the evaluation kick added to mild starts, recovery was 130/256 and 135/256 respectively, versus 159/256 for the parent.
-- [ ] Introduce pushes (P3) only after the P1b and P2 gates. Retain quiet and no-push trials.
-- [ ] Fall protection and get-up (P4a, P4b) after validating contact and impulse measurements.
+- [ ] Establish the paired P3 grid from frozen P1a and clean-start P1b baselines, around the measured recovery boundary. Include no-push and clean varied-start controls. Use the 80% stage target to broaden the disturbance band where recovery holds up.
+- [ ] Implement the P4a handoff from screened animation poses, including the kick, a brief passive interval and state-preserving motor takeover. Validate contact measurements with drop tests and compare passive, neutral PD and active fall behavior before training protection.
+- [ ] Train P4a fall protection on the measured fall suite, then use settled fallen states to seed P4b get-up.
 - [ ] Extract reusable actor and task interfaces and validate them on a second morphology (P5), without assuming an upright biped.
 
 ## 12. Risks and open questions

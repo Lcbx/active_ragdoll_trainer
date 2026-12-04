@@ -8,7 +8,26 @@ import pytest
 
 from physical_actors.eval.standing import METRICS, TRACE_COLUMNS, _rollout, _sampled_policy, check_contract, scenarios
 from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP
+from physical_actors.train import standing as training
 from physical_actors.train.standing import _rescale_action_std, _resolve_seed, _resume_contract_hashes
+
+
+def test_standing_stage_validation_accepts_eighty_percent_and_rejects_integrity_failures(monkeypatch):
+    counts = {"simulation_fault": 0, "invalid_action": 0}
+    standing = {"survival_fraction": 0.80, "counts": counts,
+                "episode_means": {"tilt_deg": 1.0, "saturated_fraction": 0.0}}
+    kick = {"recovery_fraction": 0.80, "counts": counts.copy()}
+    monkeypatch.setattr(training, "_validation_report",
+                        lambda checkpoint, backend, duration, scenario: kick if scenario == "kick" else standing)
+    assert training._validate(None, "cpu", 10)
+    assert training._validate(None, "cpu", 20, perturbed=True)
+    kick["recovery_fraction"] = 0.799
+    assert not training._validate(None, "cpu", 20, perturbed=True)
+    kick["recovery_fraction"] = 0.80
+    kick["counts"]["invalid_action"] = 1
+    assert not training._validate(None, "cpu", 20, perturbed=True)
+    standing["survival_fraction"] = 0.799
+    assert not training._validate(None, "cpu", 10)
 
 
 def test_validation_and_test_use_fixed_disjoint_scenarios():

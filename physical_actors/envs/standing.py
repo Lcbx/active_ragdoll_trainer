@@ -53,9 +53,12 @@ class StandingEnv(VecEnv):
         self.max_episode_length = ceil(cfg.episode_seconds / self.dt)
         if cfg.step_and_stop and not cfg.forward_commands:
             raise ValueError("step-and-stop requires forward commands")
+        if cfg.two_step and not cfg.step_and_stop:
+            raise ValueError("two-step requires step-and-stop")
         if cfg.forward_commands:
             task_module = step_stop if cfg.step_and_stop else locomotion
-            command_contract = task_module.command_contract(self.dt, self.max_episode_length)
+            command_options = {"steps": 2} if cfg.two_step else {}
+            command_contract = task_module.command_contract(self.dt, self.max_episode_length, **command_options)
             if cfg.horizontal_speed_penalty or cfg.settling_reward_weight:
                 raise ValueError("forward commands require the locomotion reward without extra standing bonuses")
         self.push_rng = None
@@ -117,7 +120,7 @@ class StandingEnv(VecEnv):
         action = {"mode": "offset_from_neutral", "clip": 1.0, "margin_rad": cfg.action_margin_rad}
         task = asdict(cfg)
         for option in ("perturbed_starts", "observation_noise", "domain_randomization", "nominal_start_fraction",
-                       "push_schedule", "forward_commands", "step_and_stop"):
+                       "push_schedule", "forward_commands", "step_and_stop", "two_step"):
             if not task[option]:
                 del task[option]
         self.reward_weights = dict(REWARD_WEIGHTS)
@@ -177,7 +180,8 @@ class StandingEnv(VecEnv):
             self.forward_speed = self.neutral.new_zeros(self.num_envs)
             self.move_steps = torch.zeros((self.num_envs, 2), dtype=torch.long, device=self.device)
             if cfg.step_and_stop:
-                self.step_tracker = step_stop.StepTracker(self.neutral, self.num_envs, self.dt)
+                self.step_tracker = step_stop.StepTracker(self.neutral, self.num_envs, self.dt,
+                                                           steps=command_contract.get("required_steps", 1))
                 self.step_heading = self.neutral.new_zeros((self.num_envs, 2))
             else:
                 self.foot_air_time = self.neutral.new_zeros((self.num_envs, len(self.feet)))

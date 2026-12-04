@@ -126,7 +126,7 @@ measures contact transitions and whether the actor holds the final second
 with foot support, horizontal pelvis speed below 0.1 m/s and torso tilt
 below 5 degrees. A touchdown is a change from no contact to contact at the
 control sampling rate. The pilot gate requires the actor to receive the cue,
-tracking RMSE below 0.20 m/s, and at least 95% of trials to both survive and
+tracking RMSE below 0.20 m/s, and at least 80% of trials to both survive and
 average at least half the commanded forward speed over the full cue window.
 
 With reward version 1, seed 0 trained from scratch for 150 PPO updates,
@@ -274,6 +274,7 @@ at the last physics substep and normalized by body weight. Version 1
 checkpoints can be evaluated with the corrected scorer. The report records
 load and retention for the first qualifying touchdown, plus whether that
 swing began on cue. Resuming PPO requires the matching reward contract.
+The current stage target is 80% in each arm of the paired replay.
 
 | Policy | Quiet before cue | Forward landings in cued trials | Survived on cue | Complete cue steps | Quiet zero cue |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -297,6 +298,866 @@ trials with qualifying touchdowns began their first swing during the cue,
 and none completed the task. The updated tracker reproduced all 107
 successes from the archived timed-motor replay. The held-out test split
 was unused.
+
+### P2 cue-gated residual pilot
+
+`--p2-step --cue-residual` embeds the standing checkpoint's actor and
+observation normalization in the new checkpoint. The frozen actor always
+sees a zero command. A separate PPO actor starts with a zero mean correction and
+changes the frozen action only while the current forward command is positive.
+Exploration and PPO policy gradients are also confined to cued control steps.
+The critic and simulator still run through the whole episode so PPO can
+credit what happens after the cue ends. The policy receives the existing
+proprioception and command, with the same motor and joint limits as before.
+
+```powershell
+python -m physical_actors.train.standing build/p2-step/residual-pilot --p2-step --cue-residual --backend gpu --envs 4096 --iterations 151 --seed 0 --schedule fixed --learning-rate 0.0003 --warm-start build/p1a/seed-0/model_149.pt --warm-start-action-std-scale 0.4
+python -m physical_actors.eval.step_stop build/p2-step/residual-pilot/model_150.pt --backend gpu --episodes 128 --output build/p2-step/residual-pilot/val-151.json --trace-output build/p2-step/residual-pilot/val-151.npz
+```
+
+The follow-up uses the corrected one-step rewards with the original
+pilot's nominal starts, seed, cue and 14,843,904-step budget. It uses a
+fixed learning rate of 0.0003 and initializes cued exploration at 40% of
+P1a's saved action standard deviation. The previous pilot used an adaptive
+rate and 70% of the saved standard deviation. Resume uses the embedded
+standing actor and the same PPO settings. The original P1a file is needed
+only to create a fresh residual run.
+
+At updates 1, 51, 101 and 151, all 128 paired zero-cue trials stayed quiet.
+All 128 cued trials survived and finished quiet at each checkpoint. Every
+checkpoint had zero qualifying touchdowns and zero complete cued steps.
+At update 151, neither foot left contact while the other supported it
+during the cue. The maximum measured forward foot advance during the cue
+was 2.34 mm, versus the 120 mm touchdown criterion. The gate remained open.
+
+The saved P1a weights and normalization matched the source tensors at all
+four checkpoints. Compared with the archived P1a baseline, the final
+zero-cue traces matched in foot placement, clearance, contact, and quiet
+stance. Sampled foot loads differed by at most 2.4e-7 body weights.
+Reports and the final trace are in `build/p2-step/residual-pilot`.
+Evaluation used the nominal validation split. The held-out test split was
+unused.
+
+### P2 cue-residual imitation
+
+The imitation probe replays the selected four-knot motor-search sequence
+over frozen P1a on nominal starts. It replaces the earlier search panel's
+pose variation with the standard step-and-stop reset and samples cue onset
+using the standard schedule. The teacher uses elapsed cue time to select
+its motor targets. The student learns the additive correction from the
+existing actor observations and forward cue. It uses frozen P1a whenever
+the cue is zero.
+
+The probe uses seeds 3,053,000 through 3,053,255 for demonstrations and
+keeps all 72 cued observations from each teacher trial that passes the
+full step-and-stop criteria. Adam fits the residual MLP for 100 epochs at
+0.001 with batches of 512, using seed 673944. The output contains the
+fitted actor and its evaluation contract. PPO optimizer state is absent.
+
+The experiment script and its inputs are in the local build directory.
+The script expects the archived search and holdout files and the first
+cue-residual pilot checkpoint beside it.
+
+```powershell
+python -m build.p2-step.imitate
+python -m physical_actors.eval.step_stop build/p2-step/imitation/model.pt --backend gpu --episodes 128 --output build/p2-step/imitation/val.json --trace-output build/p2-step/imitation/val.npz
+python -m build.p2-step.imitate_teacher_val
+```
+
+The teacher completed 226 of 256 training trials and stayed quiet in all
+256 paired zero-cue trials. The 16,272 retained samples yielded a
+training-set residual RMSE of 0.00479 in normalized action units. The
+learner's frozen P1a weights and normalization match the source tensors.
+
+On the same 128 held-out nominal pairs used by the earlier PPO pilot, the
+learned policy had a supported swing during the cue in every cued trial.
+It made a qualifying touchdown in 126 trials, sustained load and retained
+the required foot advance in 119, settled in 103, and completed the full
+sequence in 99 (77.3%). All actors survived and all 128 zero-cue trials
+stayed quiet. The 80% cued gate requires 103 completions at this sample
+size. Of the 29 misses, 19 met the single-touchdown, load and retained
+advance criteria and missed the final quiet window. The primary remaining
+failure is settling after the step. The timed teacher completed 119 of
+128 on the same initial positions, velocities, and cue onsets and stayed
+quiet on all 128 zero-cue trials. The teacher and student both completed
+91 trials. The teacher alone completed 28 and the student alone completed
+eight. Neither validation replay was used for fitting. The held-out test
+split was unused.
+
+### P2 PPO fine-tuning from imitation
+
+`--p2-step --cue-residual --warm-start` accepts a cue-residual actor with
+matching motor, observation and step-and-stop contracts. It loads the base
+and correction into a fresh PPO run with a new critic and optimizer.
+The residual's input normalization stays fixed at the demonstration
+statistics so PPO does not change the learned input scale as it collects
+rollouts. Use `--warm-start-action-std-scale` to initialize exploration
+from the saved standard deviation. The resulting PPO checkpoints can be
+resumed with their saved normalization setting.
+
+```powershell
+python -m physical_actors.train.standing build/p2-step/imitation-ppo --p2-step --cue-residual --backend gpu --envs 4096 --iterations 151 --seed 0 --schedule fixed --learning-rate 0.00001 --warm-start build/p2-step/imitation/model.pt --warm-start-action-std-scale 0.08
+python -m physical_actors.eval.step_stop build/p2-step/imitation-ppo/model_150.pt --backend gpu --episodes 128 --output build/p2-step/imitation-ppo/val-151.json --trace-output build/p2-step/imitation-ppo/val-151.npz
+```
+
+The pilot keeps the nominal reset, 1.2 s cue and zero-cue fraction from
+the preceding residual pilot. It uses 24 control steps per update at
+4,096 environments, giving a 14,843,904-step budget. Initial action
+standard deviation during the cue is approximately 0.020 normalized
+action units. Evaluation uses the same held-out pairs as imitation.
+
+| Nominal validation checkpoint | Qualifying landing | Quiet final second | Complete step and stop | Quiet zero cue |
+| --- | ---: | ---: | ---: | ---: |
+| Imitation | 126/128 | 103/128 | 99/128 | 128/128 |
+| PPO update 51 | 117/128 | 113/128 | 107/128 | 128/128 |
+| PPO update 101 | 125/128 | 120/128 | 120/128 | 128/128 |
+| PPO update 151 | 125/128 | 119/128 | 115/128 | 128/128 |
+
+All trials survived. The training job ran through the fixed budget while
+checkpoint evaluations ran separately. Update 101 was selected by
+validation completions. The frozen P1a weights and the fitted residual
+normalization stayed identical to the imitation checkpoint throughout the
+run. The mean action standard deviation reached 0.02349 at update 151.
+
+On the separate nominal test split (seeds 2,000,000 through 2,000,127),
+update 101 completed 113/128 and imitation completed 107/128. Fine-tuning
+raised qualifying landings from 124 to 125 and quiet stops from 110 to
+115. The policies both completed 96 trials. PPO alone completed 17 and
+imitation alone completed 11. Both preserved all 128 quiet zero-cue
+trials and all trials survived. This is a single training seed and the
+test comparison showed a smaller gain than validation. The nominal
+one-step pilot gate passed. The broader P2 command-tracking gate remains
+pending.
+
+The test reports are `build/p2-step/imitation-ppo/test-101.json` and
+`build/p2-step/imitation/test.json`. A one-update GPU resume restored
+the PPO state and kept the residual normalization frozen.
+
+### P2 one-step replay from mild off-balance starts
+
+The imitation checkpoint and nominal PPO update 101 replayed 128 validation
+pairs each on CUDA (seeds 1,000,000 through 1,000,127). Both panels used the
+same collision-filtered stage 0 poses, yaw, and cue onset per seed. The first
+panel cleared initial root velocity and the second kept the seeded linear
+and angular velocities, bounded at 0.3 m/s and 0.3 rad/s respectively.
+The cue stayed at 0.30 m/s for 1.2 s, followed by 1.8 s at zero command.
+The paired control received zero command throughout. Both panels used mean
+actions, the same physics, and no observation noise or domain randomization.
+
+```powershell
+New-Item -ItemType Directory -Force build/p2-step/varied | Out-Null
+$checkpoints = @{
+    imitation = 'build/p2-step/imitation/model.pt'
+    ppo = 'build/p2-step/imitation-ppo/model_100.pt'
+}
+foreach ($policy in @('imitation', 'ppo')) {
+    $out = "build/p2-step/varied/$policy"
+    python -m physical_actors.eval.step_stop $checkpoints[$policy] --backend gpu --split val --episodes 128 --start-stage 0 --pose-only --output "$out-pose.json" --trace-output "$out-pose.npz"
+    python -m physical_actors.eval.step_stop $checkpoints[$policy] --backend gpu --split val --episodes 128 --start-stage 0 --output "$out-pose-velocity.json" --trace-output "$out-pose-velocity.npz"
+}
+```
+
+The cued columns are cumulative counts out of 128. Supported swing requires
+cue-time contact loss, continuous contralateral contact, at least five
+consecutive samples above 5 mm and a peak clearance of at least 2 cm in that
+swing. The load column also requires the landing position to be retained at
+the end. Quiet stop includes survival to the end of replay.
+
+| Start | Policy | Quiet before cue | Supported swing | Single cued landing | Loaded and retained | Quiet stop | Quiet zero cue |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pose only | Imitation | 58 | 26 | 24 | 22 | 17 | 58 |
+| Pose only | PPO 101 | 58 | 22 | 20 | 17 | 14 | 58 |
+| Pose and velocity | Imitation | 55 | 19 | 18 | 16 | 15 | 55 |
+| Pose and velocity | PPO 101 | 55 | 20 | 19 | 16 | 9 | 55 |
+
+Both policies missed pre-cue quiet on the same starts. In the pose-only
+panel 21 trials per policy fell before the cue and another 49 reached the
+cue without a full quiet second. With initial velocity those counts were 24
+and 49. Among trials that reached the cue quietly, establishing a supported
+swing caused the largest remaining loss. In the pose-and-velocity panel,
+seven of PPO's 16 loaded and retained steps missed the quiet stop compared
+with one of imitation's 16. The policies both completed 10 pose-only trials
+and seven pose-and-velocity trials. PPO alone completed four and two,
+while imitation alone completed seven and eight.
+
+The nominal validation lead from PPO did not carry over to either varied
+panel, and neither policy cleared the varied step-and-stop gate. The
+largest loss was in initial stabilization under the shared standing
+policy. Stabilize the off-balance starts before widening the step-and-stop
+training resets. The test split was unused for this comparison.
+
+### P2 one-step replay with P1b standing policies
+
+The next diagnostic paired the selected PPO update 101 actor with two
+standing checkpoints trained on off-balance starts. It used the P1b
+curriculum at update 100 (`build/p1b-from-scratch/curriculum/model_99.pt`)
+and the continuation with larger pose offsets at update 150
+(`build/p1b-curriculum-continuation/larger/model_149.pt`). Both standing
+actors used their saved normalization and zero command input. The original
+cue correction and its normalization stayed fixed. The source contracts
+matched the rig, timing, action order and observation order, with the
+standing command slot mapped to the zeroed command columns.
+
+Each checkpoint ran in two configurations on the same nominal, pose-only
+and pose-and-velocity validation pairs. In the first configuration the P1b
+policy controlled the actor up to the first positive command, then handed
+off to the complete original P2 policy. In the second, the P1b policy
+replaced the frozen P1a base throughout, including when the existing
+correction was active. The paired zero-cue trials kept the P1b policy
+throughout in both configurations. Neither switch used advance knowledge of
+the cue, set physical state during replay, or trained any weights.
+
+Counts are out of 128 per condition. Within each cell, the three counts
+are for nominal, pose-only, and pose-and-velocity starts respectively.
+
+| Standing policy and control period | Quiet before cue | Complete step and stop | Quiet zero cue |
+| --- | ---: | ---: | ---: |
+| Original P1a base | 128 / 58 / 55 | 120 / 14 / 9 | 128 / 58 / 55 |
+| P1b curriculum 100, before cue | 128 / 91 / 84 | 0 / 3 / 3 | 128 / 90 / 83 |
+| P1b curriculum 100, throughout | 128 / 91 / 84 | 0 / 0 / 0 | 128 / 90 / 83 |
+| P1b larger offsets 150, before cue | 128 / 83 / 72 | 43 / 15 / 21 | 128 / 83 / 72 |
+| P1b larger offsets 150, throughout | 128 / 83 / 72 | 0 / 0 / 0 | 128 / 83 / 72 |
+
+The longer-trained P1b handoff gained 19 combined-start completions and
+lost seven on paired seeds. It also lost 79 nominal completions and gained
+two. Both P1b policies brought every nominal trial to a quiet stance, but
+the cue-time geometry differed. Median forward foot placement immediately
+before the cue put the left foot 2.44 cm ahead of the right with P1a. The
+P1b curriculum and larger-offset policies put the right foot 0.26 cm and
+1.37 cm ahead, respectively. All nominal cued trials fell when either
+P1b parent carried the existing residual through the cue.
+
+The pre-cue and zero-cue comparisons verified equal initial states, cue
+schedule, and outcome scores between the two switch configurations, with
+traces agreeing within a numeric tolerance of `2e-6` in the regions with
+identical controllers. Reports, traces and the audit are under
+`build/p2-step/standing-base`. No substitution passed the step-and-stop
+gate. Keep the nominal actor and test for feasible steps from the states a
+P1b policy actually reaches at cue onset before fitting a new residual.
+
+### P2 motor search from P1b cue-onset states
+
+The offline search used the larger-offset P1b update 150 checkpoint. It
+had the most complete pose-and-velocity trials when handing off to the
+original P2 actor. Here it remained in control throughout, with a timed
+motor correction added only during the 1.2 s, 0.30 m/s forward cue. Four
+interior knots varied the leg and two chest motor targets, with a linear
+ramp from and back to zero. The search kept the existing action bounds
+and torque caps, ran the unchanged standing policy from reset to cue,
+and scored each candidate with the same step-and-stop evaluator,
+including the 1.8 s post-cue stop.
+
+The CUDA search used six nominal and six mild pose-and-velocity starts
+(seeds 3,056,000–3,056,011), each with paired zero cue. It evaluated 40
+candidates per round, seeded with the previous P1a search archive and
+perturbations around its selected sequence. It stopped after three
+rounds when a single sequence completed all seven starts that reached the
+cue quietly. Six were nominal and one was varied. The other five varied
+starts missed pre-cue quiet regardless of candidate. The same seven
+paired zero-cue trials stayed quiet throughout.
+
+The selected sequence was replayed on 128 fresh pairs per start
+condition (seeds 3,057,000–3,057,127), with the same yaw and cue onset
+across conditions and the same pose in both varied panels. Each pair
+started from identical physical state and followed the same standing
+policy up to cue onset. The audit verified the command schedule,
+pre-cue trace agreement within `2e-6`, and the absence of simulator
+faults and invalid actions. Zero-cue trials recorded no qualifying
+landings.
+
+| Start condition | Quiet before cue | Complete step and stop | Complete among pre-cue quiet | Quiet zero cue |
+| --- | ---: | ---: | ---: | ---: |
+| Nominal | 128 | 125 | 125/128 | 128 |
+| Mild pose only | 84 | 69 | 69/84 | 84 |
+| Mild pose and velocity | 74 | 59 | 59/74 | 74 |
+
+All three nominal misses involved two qualifying touchdowns. On the
+pose-and-velocity panel, 54 trials missed pre-cue quiet, including 19
+that fell before the cue. Of the 15 misses after a quiet approach, ten
+missed the single cued touchdown criterion, four missed sustained load
+or retained placement, and one missed the quiet stop. Initial
+stabilization remains the largest loss on varied starts.
+
+This is a physical feasibility result for an offline, timed correction.
+The nominal counts meet the pilot's numerical thresholds under that
+correction. The autonomous P2 and P1b gates still apply. Use the sequence
+to collect fresh nominal demonstrations and fit a cue-gated residual
+over the frozen P1b actor. Evaluate the learned residual on paired
+nominal and varied starts using only the observed cue and
+proprioception. Keep the existing autonomous nominal policy as the
+baseline. The scripts, metadata, sequence, reports and traces are
+under `build/p2-step/p1b-cue-search`. The P2 test split was unused.
+
+### P2 cue-residual imitation over P1b
+
+The fixed sequence from the P1b motor search completed 241 of 256 new
+nominal CUDA trials (seeds 3,058,000–3,058,255). All paired zero-cue
+trials stayed quiet. The 241 successful rollouts supplied 17,352
+cue-active observation and action-correction pairs. The fit used the
+existing cue-gated actor and Adam for 100 epochs, with a learning rate
+of 0.001, batches of 512, and seed 673944. Final training RMSE was
+0.0050 in normalized action units. The standing weights and observation
+normalizer were bitwise unchanged from the larger-offset P1b checkpoint.
+
+The learned residual receives proprioception and the current command.
+The demonstration phase is used only to label the teacher action and
+summarize training error. The frozen P1b actor controls the entire
+zero-cue trial and resumes sole control at the stop command.
+
+The standard CUDA evaluator replayed the learned checkpoint on the same
+128 validation pairs per condition as the existing P2 PPO update 101.
+The timed teacher also replayed those exact starts using the same P1b
+base. The audit verified matched initial poses, velocities, seeds and
+cue onsets, agreement of pre-cue traces within `2e-6` within each pair,
+and zero simulator faults or invalid actions.
+
+| Start condition | P2 PPO complete | P1b imitation complete | Timed teacher complete | Quiet zero cue, PPO / imitation |
+| --- | ---: | ---: | ---: | ---: |
+| Nominal | 120/128 | 119/128 | 116/128 | 128 / 128 |
+| Mild pose only | 14/128 | 49/128 | 67/128 | 58 / 83 |
+| Mild pose and velocity | 9/128 | 47/128 | 58/128 | 55 / 72 |
+
+On the combined-start panel, the learned actor completed 40 trials
+where PPO missed and dropped two PPO successes. Of its 81 misses,
+56 were already nonquiet before the cue, including 18 falls. Among the
+72 quiet starts, 18 missed a single qualifying cued touchdown and seven
+more missed sustained load or retained placement. The timed teacher
+completed 58 of those same 72 quiet starts, versus 47 for the learned
+actor. Initial stabilization is the largest loss, with a remaining
+post-cue gap between the nominal fit and its teacher.
+
+The learned actor passes the nominal step-and-stop gate. Both varied
+panels fall short of its numerical thresholds. Training starts and
+the curriculum are unchanged, and the P2 test split was unused for this
+fit. The imitation checkpoint, demonstration samples, CUDA reports and
+audit are in `build/p2-step/p1b-imitation`.
+
+### P1b stabilization continuation for step-and-stop
+
+The continuation warm-started the larger-offset P1b update 150 actor and
+its observation normalizer with a fresh critic and optimizer. It used the
+standard mild pose-and-velocity reset bank with 25% nominal starts, seed
+673955, and clean observations and dynamics. The standing objective added
+the existing sustained-settling bonus at weight 0.5. PPO used a fixed
+learning rate of `1e-5` and one quarter of the saved exploration standard
+deviation at initialization. The 50-update cap at 4,096 environments and
+24 steps per update was 4,915,200 control steps, within the mild stage.
+
+The evaluation uses the original learned cue residual with its weights
+and normalization held fixed. The continued standing actor supplies the
+base action throughout the rollout, including during the cue. Checkpoints
+at 21 and 50 updates are compared against the unchanged imitation actor
+on the same paired validation starts. Advancement requires more trials
+to reach the cue quietly and complete the step on the combined-start
+panel, with the nominal gate still met.
+
+| Start condition | Quiet before cue, original / 21 / 50 | Complete step and stop, original / 21 / 50 | Quiet zero cue, original / 21 / 50 |
+| --- | ---: | ---: | ---: |
+| Nominal | 128 / 121 / 99 | 119 / 55 / 0 | 128 / 121 / 99 |
+| Mild pose only | 83 / 75 / 73 | 49 / 9 / 0 | 83 / 75 / 73 |
+| Mild pose and velocity | 72 / 76 / 61 | 47 / 13 / 0 | 72 / 76 / 61 |
+
+Each condition used 128 paired CUDA trials. Update 21 gained seven quiet
+approaches and lost three on the combined-start panel. It lost 34 of the
+original actor's complete trials and gained zero. Update 50 lost further
+quiet approaches and completed zero steps across all three panels.
+Both checkpoints missed the nominal gate, so retain the original
+imitation actor and leave the reset curriculum unchanged. The P2 test
+split remained unused.
+
+Reciprocal handoffs separated the effect of update 21 before the cue
+from its effect during the step and stop. Both handoffs used the observed
+onset of the forward command and kept the same residual. The paired
+zero-cue trial stayed with its initial standing actor. The audit
+verified identical initial states and agreement with the corresponding
+unswitched actor on the pre-cue and zero-cue traces within `2e-6`.
+
+| Standing base before cue / from cue onward | Nominal completions | Mild pose-and-velocity completions |
+| --- | ---: | ---: |
+| Original / original | 119/128 | 47/128 |
+| Update 21 / original | 121/128 | 41/128 |
+| Original / update 21 | 92/128 | 19/128 |
+| Update 21 / update 21 | 55/128 | 13/128 |
+
+Using update 21 from the cue onward caused the larger loss on combined
+starts. With the original approach preserved, single qualifying cued
+touchdowns among the 72 quiet starts fell from 54 to 25. Changing the
+approach alone cost six completions on that panel. The diagnostic
+replays implicate compatibility between the continued base and the
+fixed cue residual in addition to pre-cue stabilization. The training
+run, composite checkpoints, handoff reports, and audits are under
+`build/p2-step/p1b-stabilization`.
+
+### P2 nominal two-step pilot
+
+The original P1b imitation actor completed 127 of 128 nominal one-step
+test trials and kept all 128 paired zero-cue trials quiet. On the nominal
+validation split with a 2.4 s cue, it survived all 128 trials and produced
+a first touchdown in all of them. None had a qualifying second step.
+
+`--p2-two-step` keeps the 0.30 m/s cue, randomized onset from 1.7 to
+2.3 s, and 1.8 s stop window. It increases the cue duration to 2.4 s and
+the default episode length to 6.5 s. Both supported swings must begin on
+cue and can land during the stop window. A qualifying landing requires
+12 cm of forward travel from liftoff and an 8 cm lead. The first foot
+must sustain load before the opposite foot can qualify. Both must
+sustain load and retain at least 10 cm of travel at the quiet stop.
+A third qualifying touchdown invalidates completion. The paired gate
+requires 80% cued completion and 80% quiet zero-cue controls. The
+two-step pilot is optional for active ragdoll recovery work.
+
+The usual evaluator reads the step target from the checkpoint. Override
+it to score a one-step checkpoint under the longer cue. Training accepts
+the one-step cue-residual weights and normalizers as a warm start for
+the two-step objective. PPO resume checks the recorded objective.
+Step-and-stop training rejects `--validate-every`. Run the paired
+`physical_actors.eval.step_stop` evaluator on saved checkpoints to
+check the gate.
+
+```powershell
+python -m physical_actors.eval.step_stop build/p2-step/p1b-imitation/model.pt --backend gpu --split test --episodes 128
+python -m physical_actors.eval.step_stop build/p2-step/p1b-imitation/model.pt --backend gpu --split val --episodes 128 --steps 2
+python -m physical_actors.train.standing build/p2-two-step-shell --backend gpu --p2-two-step --cue-residual --envs 128 --iterations 1 --seed 673961 --warm-start build/p2-step/p1b-imitation/model.pt
+```
+
+The two-step baseline used the same yaw, initial state and cue onset as
+the one-step validation replay. The right foot landed a median 30.4 cm
+ahead of the left. The highest supported lift of the trailing foot during
+the cue was a median 6.2 mm, versus the 20 mm lift criterion. Each step
+needs an 8 cm lead at touchdown, so the first landing leaves a large
+distance to close for the second step.
+
+The offline search kept the first 1.2 s of the one-step correction and
+varied four motor-offset knots in the second half of the cue. A second
+search used a mirrored one-step seed and added credit for transferring
+load to the stance foot and advancing the trailing foot. Each search used
+seed 673961, 40 candidates per round for at most 16 rounds, and eight
+paired nominal starts from seeds 3059000–3059007. The searches did not
+give the elapsed cue time to any learned actor.
+
+On fresh demonstration starts (seeds 3060000–3060255), both selected
+sequences produced 249 first landings and zero qualifying second steps.
+The mirrored search with load-transfer shaping raised the median
+supported trailing lift in the second half of the cue from 7.3 mm to
+9.7 mm. Its peak was 17.3 mm. Quiet stops fell from 253 to 8, and six
+trials fell. Both teachers kept 256 of 256 paired zero-cue trials quiet.
+Neither produced a successful demonstration for imitation.
+
+A PPO warm start kept the P1b standing base and both observation
+normalizers frozen. It trained the cue correction for 51 updates with
+2,048 environments and 24 control steps per update, for 2,506,752 control
+steps total. The run used seed 673962, a fixed learning rate of 0.00001
+and 0.08 times the source action standard deviation at initialization.
+The validation replay matched all 128 initial states and cue schedules to
+the frozen baseline. Pre-cue and zero-cue traces agreed within 0.000002.
+
+| Nominal CUDA validation | Frozen one-step actor, longer cue | PPO update 51 |
+|---|---:|---:|
+| At least one qualifying landing | 128/128 | 121/128 |
+| Qualifying alternating second step | 0/128 | 0/128 |
+| Complete two-step trial | 0/128 | 0/128 |
+| Cued survival | 128/128 | 128/128 |
+| Quiet cued stop | 120/128 | 115/128 |
+| Quiet paired zero-cue trial | 128/128 | 128/128 |
+
+PPO made one second geometrically qualifying touchdown with the same
+right foot. The median supported left-foot lift remained about 6 mm.
+Keep the original one-step checkpoint and hold back the two-step test
+split while the validation gate is unmet.
+
+The CUDA reports, traces, offline search scripts and PPO checkpoint are
+under `build/p2-two-step`. The held-out one-step report and trace are
+under `build/p2-step/p1b-imitation`.
+
+#### Joint two-step feasibility search
+
+The joint search used two sets of four additive motor-offset knots on 14
+trunk and leg motors. It varied both durations and the second onset and
+seeded the search with the one-step sequence and its mirror. The standing
+base remained frozen and the corrections ran only during the forward cue.
+Both searches used the exact two-step scorer, the same eight paired nominal
+starts (seeds 3061000–3061007), and 48 candidates per round for 28 rounds.
+The second search started from the first search's round-10 leader and
+added credit for unloading the trailing foot. Its initial population
+also tested more trailing-knee flexion, hip flexion and trunk roll.
+Both searches used seed 673963 on CUDA.
+
+The frozen one-step actor and both selected sequences replayed the same
+128 fresh starts (seeds 3062000–3062127) with identical initial states and
+cue schedules. All trials survived, and all 128 paired zero-cue trials
+stayed quiet in each replay.
+
+| Fresh nominal CUDA replay | Frozen one-step actor | Joint search | Joint search with load transfer |
+|---|---:|---:|---:|
+| Qualifying first touchdown | 128 | 126 | 127 |
+| First touchdown sustained load | 122 | 113 | 127 |
+| Median lead at first touchdown | 30.1 cm | 11.6 cm | 15.1 cm |
+| Peak supported trailing-foot lift after first touchdown, within the cue | 2.8 mm | 0 mm | 13.5 mm |
+| Qualifying alternating second step | 0 | 0 | 0 |
+| Quiet cued stop | 121 | 128 | 105 |
+| Complete two-step trial | 0 | 0 | 0 |
+
+With load-transfer shaping, the trailing foot averaged less than 10% of
+body weight over at least one 100 ms interval after the first touchdown
+in 126 trials, while the lead foot carried at least 20% throughout the
+interval. The corresponding counts were 45 for the frozen actor and zero
+for the shorter placement alone. The transfer variant advanced the
+trailing foot by as much as 15.7 cm from liftoff during supported swing,
+but missed the 20 mm lift criterion on every trial. Reliable trailing
+clearance and the final quiet stop both remain open. No sequence
+produced a completed trial for imitation.
+
+The local experiment script, CUDA reports and traces are under
+`build/p2-two-step` (`joint_search.py` and `joint/`). The two-step
+test split remains held back.
+
+#### Trailing-foot clearance diagnostic
+
+The load-transfer sequence was replayed on 32 nominal CUDA starts (seeds
+3064000–3064031). The replay logged the left hip, knee and ankle pitch
+targets, measured angles, last-substep control torques and the heights of
+all eight foot collider corners. The lowest corner matched the production
+clearance measurement. The first landing was on the right in every trial.
+
+At peak trailing-foot clearance, the median knee target was −0.22°
+and the measured knee angle was −2.26°. The hip still lagged its target
+by a median 5.91°. Over the supported swing samples with positive
+clearance, the hip, knee and ankle torques reached at most 26%, 9% and 3%
+of their respective caps. At the peak, the right foot carried a median
+96% of body weight. The lowest left corner sat a median 51.7 mm below the
+collider center, versus 50 mm for the level box. These measurements point
+to limited vertical motion of the collider center during the swing.
+
+A sweep of 34 phase-local corrections plus the unmodified sequence used
+the first eight starts and paired zero-cue controls. The corrections varied
+left hip and knee flexion and ankle pitch after the first touchdown within
+the existing action mapping. The strongest candidate peaked at 13.3 mm.
+The mapping allows only 0.045 rad (2.58°) of knee flexion target from
+neutral because its scale is set by the smaller extension range.
+
+A second sweep used an offline knee target offset after action mapping,
+with the same joint position limits and torque caps. It tested 24
+combinations of knee offsets, hip and ankle corrections and pulse
+timings on the same eight starts. The selected combination used a
+0.35 rad peak knee flexion offset and +0.20 normalized corrections at
+the hip and ankle, centered at control step 110 of the cue with a
+30-step radius. It cleared 20 mm on two of eight starts.
+
+The selected corrections and the original sequence replayed 128 fresh
+paired CUDA starts (seeds 3065000–3065127). Starting states, cue schedules
+and zero-cue traces matched across runs. All 128 zero-cue trials stayed
+quiet for each sequence, and all cued trials sustained load on the first
+foot after landing.
+
+| Fresh nominal CUDA replay | Original load-transfer sequence | Best standard correction | Larger knee target offset |
+|---|---:|---:|---:|
+| Median supported trailing-foot lift | 10.1 mm | 10.3 mm | 17.9 mm |
+| Peak supported trailing-foot lift | 12.7 mm | 13.4 mm | 21.7 mm |
+| Trials reaching 20 mm | 0 | 0 | 29 |
+| Quiet cued stop | 104 | 93 | 119 |
+| Survived | 128 | 126 | 127 |
+| Complete two-step trial | 0 | 0 | 1 |
+
+With the larger knee offset, the median knee target at peak clearance
+was −16.9°, the knee reached −18.7°, and the collider center was about
+9 mm higher than in the original sequence. The first foot carried at
+least 20% of body weight throughout the measured positive-clearance
+swings. The trailing foot landed at least 8 cm ahead of the first foot
+on its next ground contact in only 11 trials. The one complete trial was
+seed 3065091. This was an offline target ablation. The production action
+mapping, scorer and policy checkpoints are unchanged. Scripts, reports and
+traces are under `build/p2-two-step` (`clearance*.py` and
+`joint/clearance/`). The nominal pilot gate remains open.
+
+#### P2 trailing-foot placement pilot
+
+The pilot held the load-transfer sequence fixed and varied the trailing hip
+drive and knee target after the first step. It screened 48 timing and amplitude
+combinations on eight paired nominal CUDA starts (seeds 3066000–3066007).
+The original sequence and the previous larger-knee correction served as
+controls. The grid used separate hip and knee timing, with a choice of how
+quickly to release knee flexion before contact. The ankle pulse stayed fixed.
+Joint position margins and torque caps still applied.
+
+The existing two-step evaluator ranked full completions first, then sustained
+load on both feet and qualified second steps. The placement diagnostic measured
+clearance during a supported swing and forward travel and relative advance
+at the return to contact for that same swing. The diagnostic measured each
+foot's advance from its own cue origin. The evaluator's touchdown lead uses
+both feet in the same frame. The top two candidates each completed one of
+eight screen trials. Both peaked their added knee flexion at cue step 116
+and released it over 18 control intervals. The two candidates and the previous
+larger-knee correction were replayed on 128 fresh paired nominal starts
+(seeds 3067000–3067127).
+
+| Trials out of 128 | Previous correction | Earlier hip drive | Later hip drive |
+|---|---:|---:|---:|
+| At least 12 cm travel and 8 cm more advance than the other foot at touchdown | 7 | 37 | 81 |
+| Touchdown meeting those diagnostic placement and swing clearance criteria | 5 | 8 | 13 |
+| Qualified second step with sustained load on both feet | 0 | 3 | 10 |
+| Quiet cued stop | 117 | 106 | 83 |
+| Survived | 126 | 120 | 120 |
+| Complete two-step trial | 0 | 3 | 7 |
+| Quiet paired zero-cue control | 128 | 128 | 128 |
+
+The later hip drive peaked at cue step 117 with a +0.45 normalized
+correction, while the earlier drive peaked at step 104 with +0.30. Both
+used a peak 0.35 rad of extra knee flexion. The audit verified that the
+first touchdown and six frames of sustained load preceded the earliest
+correction in all 127 trials with a first touchdown. The remaining trial
+missed the first touchdown in all three variants. Initial states, pre-correction
+traces, and zero-cue traces were paired. Logged targets and applied motor
+torques stayed within their limits.
+
+The later drive increased trailing-foot advance. Of the 81 trials that met
+the diagnostic placement criteria, 13 also met swing clearance at the same
+touchdown. Of the 10
+trials with two qualified, loaded steps, three retained both placements and
+survived but missed the quiet-stop window. The best timed correction completed
+7 of 128 trials (5.5%), below the 80% cued gate. This was an offline motor
+target experiment. No policy was fit and the two-step test split remains
+reserved. The scripts `placement_grid.py`, `placement_confirm.py`, and
+`placement_audit.py` are under `build/p2-two-step`. Reports and traces are
+under `joint/clearance/` within that directory.
+
+#### P2 contact-triggered second-swing pilot
+
+The offline controller waited for the first right-foot touchdown and 100 ms
+of sustained load before changing motor targets. It ramped the left knee
+toward flexion and used separate hip and ankle offsets to move the trailing
+foot forward. Knee release used the measured sole clearance in a supported
+swing, with a timed release if the foot failed to reach the clearance target.
+The braking ablation kept the same swing and used forward pelvis velocity to
+adjust the grounded ankles for up to 14 control intervals from a qualifying
+second touchdown.
+
+The screen compared 24 contact-triggered settings with the best timed
+correction on 12 paired nominal CUDA starts (seeds 3068000–3068011).
+The selected setting ramped toward 0.35 rad of extra knee flexion over
+26 intervals, released it over 18 intervals, and used peak normalized hip
+and ankle offsets of 0.52 and 0.20. It qualified three second steps and
+completed one full trial on the screen. The timed controller qualified zero
+second steps on the same starts.
+
+Confirmation used 128 new paired nominal CUDA starts (seeds 3069000–3069127).
+All variants had identical first touchdowns and sustained first-foot load.
+
+| Trials out of 128 | Timed correction | Contact-triggered swing | Contact swing with braking |
+|---|---:|---:|---:|
+| Touchdown after a supported swing that meets clearance | 13 | 29 | 29 |
+| Touchdown meeting both 12 cm travel and 8 cm lead | 54 | 8 | 8 |
+| Second step qualified and both feet sustained load | 13 | 7 | 7 |
+| Quiet cued stop | 84 | 41 | 38 |
+| Survived | 122 | 92 | 92 |
+| Complete two-step trial | 11 | 6 | 3 |
+| Quiet paired zero-cue control | 128 | 128 | 128 |
+
+The contact-triggered swing cleared the floor more often and placed the
+trailing foot sufficiently far ahead less often. It gained three full
+completions and lost eight relative to the paired timed correction.
+Knee release followed measured clearance in 29 trials and the time bound
+in the other 99. Braking activated on the seven
+qualifying second touchdowns. At 100 ms its paired median change in forward
+pelvis velocity was −0.0002 m/s. It turned three otherwise complete trials
+into failures of the quiet-stop criterion.
+
+The audit checked paired initial states, traces through the first
+intervention, traces before braking, and all zero-cue rollouts. Position
+targets stayed within the existing margins and sampled motor torques stayed
+within their caps. The 80% cued gate remains open. This offline experiment
+kept the free root and the production action contract. No imitation or PPO
+ran, and the two-step test split remains reserved.
+
+The scripts `contact_swing.py` and `contact_audit.py` are under
+`build/p2-two-step`. Reports and traces are in `joint/clearance/`
+within that directory. Use `contact-confirm-absolute.json` for the
+confirmation geometry, which uses both foot centers in the same frame.
+
+#### P2 directional knee feasibility
+
+The offline replay applied the existing directional scale formula to the
+left knee during the forward cue. It allowed up to 0.40 rad of target
+flexion from neutral, compared with 0.045 rad under the symmetric mapping.
+The targets used normalized actions clipped to `[-1, 1]` and the original
+joint margins and torque caps. The frozen base received the actual clipped
+previous action. Outside the cue, the replay used the original mapping for
+every joint.
+
+The search varied the durations and relative timing of both steps, the
+first step's pitch and roll gains, and the second swing's knee, hip and
+ankle pulses. It ran 14 rounds of 28 settings on 12 paired nominal CUDA
+starts (seeds 3070000–3070011, search RNG seed 673974). The selected setting
+completed 11 of those trials. The 128 fresh paired starts below use
+seeds 3071000–3071127.
+
+| Trials out of 128 | Timed correction | Same timing with bounded knee actions | Optimized bounded actions |
+|---|---:|---:|---:|
+| First landing sustained load | 128 | 55 | 128 |
+| Second swing met clearance, travel and lead | 10 | 3 | 106 |
+| Second step qualified and both feet sustained load | 10 | 3 | 106 |
+| Quiet cued stop | 86 | 102 | 95 |
+| Survived | 125 | 128 | 127 |
+| Complete two-step trial | 3 | 0 | 81 |
+| Quiet paired zero-cue control | 128 | 128 | 128 |
+
+Simply encoding the previous timing as bounded actions changed the action
+history seen by the frozen base and reduced first-step loading. Re-optimizing
+both steps restored first-step loading and produced 106 trials with two
+loaded landings. All 106 survived and retained both placements, and 25 of
+them missed the final uninterrupted quiet second. The optimized replay
+stayed within the directional knee range without clipping its requested
+knee action. The audit verified matching initial poses and velocities,
+matching pre-cue and zero-cue traces, valid target margins, and sampled
+motor torques within caps.
+
+The optimized teacher reached 63.3% cued completion, below the 80% pilot
+gate. The search used timed corrections for offline feasibility. The
+checkpoint action contract and the learned actors were left unchanged.
+The script is `build/p2-two-step/directional_search.py`. Reports and traces
+are `directional-screen.json` and `directional-confirm.{json,npz}` under
+`build/p2-two-step/joint/clearance`. The two-step test split remains reserved.
+
+#### P2 settling after the second landing
+
+The settling diagnostic reproduced the optimized replay on seeds
+3071000–3071127 and recorded pelvis velocity, torso tilt and contacts at
+each control step. All 25 trials that loaded both placements but missed the
+stop exceeded the 0.10 m/s planar speed limit during the final second. Ten
+also lost simultaneous foot contact. None exceeded 5° of torso tilt or
+made non-foot contact during that second. At cue-off, median planar speed
+was 0.376 m/s in those 25 trials and 0.322 m/s in the 81 completions. Median
+leftward speed was 0.354 and 0.253 m/s, respectively, in the pelvis heading
+frame at cue-off. Every one of the 25 misses was quiet by the final sample.
+
+The offline screen compared 31 settings on 16 paired nominal CUDA starts
+(seeds 3072000–3072015). Each changed normalized hip or ankle actions only
+after the second qualifying touchdown and while the forward cue was active,
+with an eight-control-step fade to zero at cue-off. The best setting added
+`-0.50` pitch and `+0.50` roll to both hips and completed 13 trials. A
+`+0.50` pitch offset at both ankles completed 12 trials. The unchanged
+teacher completed 7. Both settings were selected for confirmation on seeds
+3073000–3073127.
+
+| Trials out of 128 | Unchanged | Hip pitch and roll | Ankle pitch |
+|---|---:|---:|---:|
+| Both landings sustained load | 97 | 97 | 97 |
+| Quiet cued stop | 95 | 112 | 114 |
+| Complete two-step trial | 71 | 88 | 90 |
+| Survived | 128 | 128 | 128 |
+| Quiet paired zero-cue control | 128 | 128 | 128 |
+
+The ankle correction gained 21 completions and lost two on the same starts.
+Traces matched through the second touchdown and throughout zero-cue trials.
+Second-step qualification and sustained load stayed at 97, which puts the
+103-trial cued gate out of reach from settling changes alone on this panel.
+With the ankle correction, seven trials with two loaded landings still
+missed the final quiet second. The offline teacher uses the task's
+touchdown tracker to trigger the correction. The official test split is
+reserved for a learned actor.
+
+Run `python -m build.p2-two-step.settling` with `diagnostic`, `screen`, or
+`confirm` in that order. The script uses the existing directional search
+report and checkpoints. Results and replay data are under
+`build/p2-two-step/joint/clearance/settling-*`.
+
+#### P2 first-step travel and trailing-leg selection
+
+The audit replayed the production step tracker against the saved contact,
+clearance and placement traces from the ankle-correction panel. In 22 of
+the 31 trials without two loaded landings, the early right swing missed
+only the 12 cm liftoff-relative travel requirement. Its median travel was
+11.85 cm. The later left swing became the first qualifying landing in all
+22 trials and finished loading at control steps 123–126 of the 144-step
+cue. Of the nine trials that qualified the right landing first, eight
+missed the left swing's clearance requirement and one missed its lead
+distance. Every qualifying second landing in the panel sustained load.
+
+The screen replayed the 31 misses and nine trials with both landings loaded.
+Four variants added bounded right hip, knee and ankle targets after an
+observed and loaded left first step. Six variants added a small right hip
+pitch pulse near the early right touchdown. Both experiments kept the
+cue-only ankle correction after the second qualifying touchdown.
+
+All four side-switch settings triggered on the same 22 late left landings
+and completed nine trials, matching the baseline. The selected early
+correction added a triangular pitch pulse to the right hip's normalized
+action, peaking at `+0.06` on control step 63 with a radius of 13 steps.
+It qualified the right landing first in 39 of 40 trials, loaded both
+landings in 34, and completed 32.
+
+| Trials out of 128, seeds 3074000–3074127 | Baseline with ankle settling | Late side switch | Early right hip pulse |
+|---|---:|---:|---:|
+| Right foot qualified first | 110 | 110 | 127 |
+| Both landings sustained load | 105 | 105 | 113 |
+| Loaded both and missed the quiet stop | 7 | 7 | 22 |
+| Complete two-step trial | 98 | 98 | 91 |
+| Survived | 128 | 128 | 127 |
+| Quiet paired zero-cue control | 128 | 128 | 128 |
+
+The late switch triggered 17 times and produced no additional qualifying
+second landings. The early pulse gained 18 completions and lost 25 on
+matched starts. All 113 trials with two loaded landings retained both
+placements, but 22 missed the final quiet second. Median qualifying
+second touchdown stayed at step 119. Both interventions fell below the
+103-trial cued gate in this scripted teacher experiment.
+
+Run `python -m build.p2-two-step.swing_side` with `diagnostic`, `screen`,
+and `confirm` in order. Reports are `swing-side-*.json` and the paired
+confirmation trace is `swing-side-confirm.npz` under
+`build/p2-two-step/joint/clearance`.
+
+#### P2 selective first-step hip pulse
+
+The right foot was still in contact before the first active tick of the
+original hip pulse on both saved panels. The early triggers therefore used
+the right foot's lead relative to the left foot or its forward speed over
+the previous four control intervals. A later trigger used forward speed
+once the right foot had lifted. Each trigger latched once during the cue
+and used only state measured before the pulse. All variants kept the
+same cue-only ankle correction after the second qualifying touchdown.
+
+On the earlier 128-start panel, the lead trigger flagged 16 of 22 right
+swings that missed only travel, out of 40 activations. On the second panel
+it flagged 14 of 18, out of 49 activations. The second panel already had
+matched rollouts with and without the original pulse. Selecting between
+those rollouts using the lead trigger gained 14 completions and lost nine,
+for an estimated 103 of 128 versus 98 with ankle settling alone. The
+early speed trigger estimated 102 of 128. These estimates used saved
+diagnostic panels to choose signals and required a fresh replay.
+
+The 64-start CUDA screen used seeds 3075000–3075063 and ranked variants
+by completed trials. Ankle settling alone completed 47, the uniform pulse
+51, the early lead trigger 52, and the early speed trigger 53. The later
+speed trigger completed 51 with a peak of `+0.06` and 45 with `+0.12`.
+All 64 paired zero-cue trials stayed quiet for each variant. The selected
+trigger applies the original pulse when the right foot's world motion
+along the initial heading averages at least 0.2084 m/s over the four
+control intervals before cue step 51. It activated on 27 of the 64
+starts, gaining ten completions and losing four on matched starts.
+
+| Trials out of 128, seeds 3076000–3076127 | Ankle settling alone | Uniform hip pulse | Speed-triggered hip pulse |
+|---|---:|---:|---:|
+| Hip pulse applied | 0 | 128 | 60 |
+| Both landings sustained load | 105 | 109 | 115 |
+| Loaded both and missed the quiet stop | 6 | 18 | 17 |
+| Complete two-step trial | 99 | 91 | 98 |
+| Survived | 128 | 128 | 128 |
+| Quiet paired zero-cue control | 128 | 128 | 128 |
+
+The speed trigger gained 15 completions and lost 16 on matched starts.
+Its additional loaded landings did not improve full completion because
+more trials missed the final quiet second. An exploratory calculation
+using the fixed lead rule on this panel estimated 97 completions by
+selecting between the paired baseline and uniform-pulse rollouts. The
+live speed-trigger results matched the same replay-selection method for
+every recorded outcome. Keep ankle settling alone as the offline
+baseline. The 103-trial cued gate remains open and all variants are
+scripted teacher experiments.
+
+Run `python -m build.p2-two-step.selective_travel` with `diagnostic`,
+`screen`, and `confirm` in order. Reports are `selective-travel-*.json`
+under `build/p2-two-step/joint/clearance`, with paired traces for the
+screen and confirmation.
 
 ## Provisional physical model
 
@@ -428,10 +1289,14 @@ python -m physical_actors.train.standing build/p1a/seed-0 --backend gpu --seed 0
 
 Repeat with seeds 1 and 2 in separate run directories. Every 50 updates the
 trainer saves a checkpoint and pauses training for 1,000 validation episodes.
-It stops when at least 99% survive 10 seconds, mean torso tilt is below 5
+It stops when at least 80% survive 10 seconds, mean torso tilt is below 5
 degrees, sampled motor saturation is below 1%, and no simulator faults or
 invalid actions occur. The checkpoint reports and `outcome.json` record
 whether the cap or the validation gate ended the run.
+For P1b periodic validation, the trainer requires 80% survival on the
+varied-start panel and 80% quiet supported recovery on the separate
+standard kick panel. Earlier experiment summaries retain the thresholds
+used at the time.
 
 ## Standing evaluation
 

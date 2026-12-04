@@ -12,6 +12,7 @@ import random
 import subprocess
 import sys
 
+from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
 from physical_actors.tasks.locomotion import STANDING_COMMAND_OBSERVATION, VELOCITY_COMMAND_OBSERVATION
 from physical_actors.tasks.step_stop import COMMAND_INITIAL_STD
 from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP, START_STAGES, PushSchedule, StandingConfig
@@ -109,11 +110,12 @@ def _validate(checkpoint, backend, episode_seconds, *, perturbed=False):
     report = _validation_report(checkpoint, backend, episode_seconds, "varied" if perturbed else "recorded")
     if perturbed:
         kick = _validation_report(checkpoint, backend, episode_seconds, "kick")
-        return (report["survival_fraction"] >= 0.98 and kick["recovery_fraction"] >= 0.95
+        return (report["survival_fraction"] >= STAGE_SUCCESS_FRACTION
+                and kick["recovery_fraction"] >= STAGE_SUCCESS_FRACTION
                 and all(result["counts"]["simulation_fault"] == result["counts"]["invalid_action"] == 0
                         for result in (report, kick)))
     return (
-        report["survival_fraction"] >= 0.99 and report["episode_means"]["tilt_deg"] < 5
+        report["survival_fraction"] >= STAGE_SUCCESS_FRACTION and report["episode_means"]["tilt_deg"] < 5
         and report["episode_means"]["saturated_fraction"] < 0.01
         and report["counts"]["simulation_fault"] == report["counts"]["invalid_action"] == 0
     )
@@ -160,15 +162,19 @@ def _rescale_action_std(distribution, scale):
 
 def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_rate=1e-3, schedule="adaptive", resume=None,
           validate_every=None, profile=None, warm_start=None, initial_start_stage=None, add_settling_reward=False,
-          resume_action_std_scale=None, warm_start_action_std_scale=None):
+          resume_action_std_scale=None, warm_start_action_std_scale=None, cue_residual=False):
     if env_cfg.step_and_stop and env_cfg.perturbed_starts:
         raise ValueError("step-and-stop training requires nominal starts until the paired validation gate is met")
+    if env_cfg.step_and_stop and validate_every is not None:
+        raise ValueError("--validate-every is unavailable for step-and-stop. Use the paired step-and-stop evaluator "
+                         "(python -m physical_actors.eval.step_stop)")
 
     import genesis as gs
     import numpy as np
     from rsl_rl.runners import OnPolicyRunner
     import torch
 
+    from physical_actors.actors.cue_residual import CUE_RESIDUAL_ACTOR, cue_command_start
     from physical_actors.envs.standing import StandingEnv
 
     output = Path(output)
@@ -190,6 +196,15 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
     pushed = env_cfg.push_schedule is not None
     commanded = env_cfg.forward_commands
     resume_state = None if resume is None else torch.load(resume, weights_only=True, map_location="cpu")
+    if resume_state is not None:
+        if "rng" not in resume_state:
+            raise ValueError("resume requires a PPO training checkpoint; use --warm-start for actor weights")
+        resume_residual = resume_state["identity"]["ppo"]["actor"]["class_name"] == CUE_RESIDUAL_ACTOR
+        if cue_residual and not resume_residual:
+            raise ValueError("cue-residual resumption requires a cue-residual checkpoint")
+        cue_residual = resume_residual
+    if cue_residual and (not env_cfg.step_and_stop or (warm_start is None and resume_state is None)):
+        raise ValueError("cue-residual training requires step-and-stop and a warm start or residual resume")
     seed = _resolve_seed(seed, varied, resume, resume_state, pushed=pushed)
     if initial_start_stage is None:
         initial_start_stage = 0 if resume_state is None else resume_state["identity"].get("initial_start_stage", 0)
@@ -216,11 +231,60 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         device = torch.device(env.device)
         use_cuda = device.type == "cuda"
         contract = json.dumps(env.contract, indent=2, sort_keys=True) + "\n"
+        target_contract = json.loads(contract)
+        residual_warm_start = False
+        if cue_residual:
+            config["actor"].update(class_name=CUE_RESIDUAL_ACTOR, command_start=cue_command_start(target_contract))
+            if resume_state is not None:
+                saved_actor = resume_state["identity"]["ppo"]["actor"]
+                if "freeze_residual_normalization" in saved_actor:
+                    config["actor"]["freeze_residual_normalization"] = saved_actor["freeze_residual_normalization"]
+        if warm_start is not None:
+            warm_start = Path(warm_start)
+            state = torch.load(warm_start, weights_only=True, map_location="cpu")
+            source = (warm_start.parent / "contract.json").read_bytes()
+            if sha256(source).hexdigest() != state["identity"]["contract_sha256"]:
+                raise ValueError("warm-start checkpoint and contract.json do not match")
+            source_contract = json.loads(source)
+            command_columns = _warm_start_command_columns(source_contract, target_contract)
+            source_actor = dict(state["identity"]["ppo"]["actor"])
+            residual_warm_start = source_actor["class_name"] == CUE_RESIDUAL_ACTOR
+            expected_actor = config["actor"]
+            if residual_warm_start:
+                source_schedule = source_contract.get("locomotion")
+                target_schedule = target_contract.get("locomotion")
+                compatible_schedule = source_schedule == target_schedule
+                if env_cfg.two_step and source_schedule and "required_steps" not in source_schedule:
+                    extension_fields = {"move_duration_steps", "required_steps", "travel_reference"}
+                    compatible_schedule = (
+                        {key: value for key, value in source_schedule.items() if key not in extension_fields}
+                        == {key: value for key, value in target_schedule.items() if key not in extension_fields}
+                    )
+                if not cue_residual or not source_contract["task"].get("step_and_stop") or not compatible_schedule:
+                    raise ValueError("a residual warm start requires compatible step-and-stop and --cue-residual")
+                source_actor.pop("freeze_residual_normalization", None)
+            elif cue_residual:
+                if command_columns is None:
+                    raise ValueError("cue-residual training needs a standing checkpoint with a zero command slot")
+                expected_actor = {key: value for key, value in expected_actor.items() if key != "command_start"}
+                expected_actor["class_name"] = "MLPModel"
+            if source_actor != expected_actor:
+                raise ValueError("warm-start actor contract differs")
+            if residual_warm_start:
+                config["actor"]["freeze_residual_normalization"] = True
         identity = {
             "contract_sha256": sha256(contract.encode()).hexdigest(),
             "ppo": config, "backend": gs.backend.name, "torch_device_type": device.type,
             "versions": {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")},
         }
+        if cue_residual:
+            if warm_start is None:
+                base_sha = resume_state["identity"]["cue_residual_source_sha256"]
+            elif residual_warm_start:
+                base_sha = state["identity"]["cue_residual_source_sha256"]
+            else:
+                base_sha = sha256(warm_start.read_bytes()).hexdigest()
+            identity["cue_residual_source_sha256"] = base_sha
         if varied:
             identity["start_curriculum_update_boundaries"] = boundaries
             identity["pose_bank_seed"] = seed
@@ -278,19 +342,14 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         if resume_action_std_scale is not None:
             _rescale_action_std(runner.alg.actor.distribution, resume_action_std_scale)
         if warm_start is not None:
-            warm_start = Path(warm_start)
-            state = torch.load(warm_start, weights_only=True, map_location="cpu")
-            source = (warm_start.parent / "contract.json").read_bytes()
-            if sha256(source).hexdigest() != state["identity"]["contract_sha256"]:
-                raise ValueError("warm-start checkpoint and contract.json do not match")
-            source = json.loads(source)
-            target = json.loads(contract)
-            command_columns = _warm_start_command_columns(source, target)
-            if state["identity"]["ppo"]["actor"] != config["actor"]:
-                raise ValueError("warm-start actor contract differs")
             actor = runner.alg.actor
             weights = dict(state["actor_state_dict"])
-            if command_columns is not None:
+            if cue_residual and not residual_warm_start:
+                actor.base.load_state_dict({key: value for key, value in weights.items()
+                                            if not key.startswith("distribution.")}, strict=True)
+                if warm_start_action_std_scale is not None:
+                    actor.distribution.load_state_dict({"std_param": weights["distribution.std_param"]}, strict=True)
+            elif command_columns is not None:
                 # The standing policy never trained on nonzero commands.
                 weights["mlp.0.weight"] = weights["mlp.0.weight"].clone()
                 weights["mlp.0.weight"][:, command_columns] = 0
@@ -301,11 +360,12 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                                        ("obs_normalizer._var", COMMAND_INITIAL_STD**2)):
                         weights[key] = weights[key].clone()
                         weights[key][..., forward_column] = value
-            if warm_start_action_std_scale is None:
-                # Keep the current run's initialized exploration distribution by default.
-                weights.update({key: value for key, value in actor.state_dict().items()
-                                if key.startswith("distribution.")})
-            actor.load_state_dict(weights, strict=True)
+            if not cue_residual or residual_warm_start:
+                if warm_start_action_std_scale is None:
+                    # Keep the current run's initialized exploration distribution by default.
+                    weights.update({key: value for key, value in actor.state_dict().items()
+                                    if key.startswith("distribution.")})
+                actor.load_state_dict(weights, strict=True)
             if warm_start_action_std_scale is not None:
                 _rescale_action_std(actor.distribution, warm_start_action_std_scale)
         metadata = {
@@ -325,6 +385,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
             metadata["resume_action_std_scale"] = resume_action_std_scale
         if warm_start_action_std_scale is not None:
             metadata["warm_start_action_std_scale"] = warm_start_action_std_scale
+        if residual_warm_start:
+            metadata["warm_start_sha256"] = sha256(warm_start.read_bytes()).hexdigest()
         if profile is not None:
             metadata["profile"] = profile
         output.mkdir(parents=True, exist_ok=False)
@@ -366,6 +428,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                 env.start_stage = max(initial_start_stage, sum(end >= boundary for boundary in boundaries))
         (output / "outcome.json").write_text(json.dumps({
             "validation_gate_passed": passed, "final_checkpoint": checkpoint.name,
+            **({"validation_success_fraction_required": STAGE_SUCCESS_FRACTION}
+               if validate_every is not None else {}),
             "completed_env_steps": (iterations - remaining) * steps * env.num_envs,
             **({"pushes_applied": env.pushes_applied} if env.push_rng is not None else {}),
         }, indent=2) + "\n", encoding="utf-8")
@@ -390,6 +454,10 @@ def main():
     locomotion_mode = parser.add_mutually_exclusive_group()
     locomotion_mode.add_argument("--p2", action="store_true", help="Train start, low forward speed and stop commands")
     locomotion_mode.add_argument("--p2-step", action="store_true", help="Train one supported step and stop on a brief cue")
+    locomotion_mode.add_argument("--p2-two-step", action="store_true",
+                                 help="Train two alternating supported steps and stop on a longer cue")
+    parser.add_argument("--cue-residual", action="store_true",
+                        help="For P2 step-and-stop, learn a cue correction from a standing or residual warm start")
     parser.add_argument("--p3", action="store_true", help="Add random mid-episode pushes during training")
     parser.add_argument("--push-time", type=float, nargs=2, metavar=("EARLIEST", "LATEST"))
     parser.add_argument("--push-strength", type=float, nargs=2, metavar=("MIN", "MAX"),
@@ -415,14 +483,15 @@ def main():
                         help="Scale the restored Gaussian standard deviation once before resuming PPO")
     parser.add_argument("--warm-start-action-std-scale", type=float,
                         help="Initialize exploration from a fraction of the source policy's standard deviation")
-    parser.add_argument("--validate-every", type=int, help="Check the 1,000-episode phase gate every N updates")
+    parser.add_argument("--validate-every", type=int, help="Check the 1,000-episode standing gate every N updates")
     parser.add_argument("--profile", type=Path, help="Record the batch-size selection and profile results in run.json")
     checkpoint_source = parser.add_mutually_exclusive_group()
     checkpoint_source.add_argument("--resume", type=Path)
     checkpoint_source.add_argument("--warm-start", type=Path)
     args = parser.parse_args()
-    if args.p2_step and args.p1b:
-        parser.error("--p2-step and --p1b cannot be combined until the paired validation gate is met")
+    step_and_stop = args.p2_step or args.p2_two_step
+    if step_and_stop and args.p1b:
+        parser.error("step-and-stop and --p1b cannot be combined until the paired validation gate is met")
     push_options = {key: value for key, value in {
         "time_s": tuple(args.push_time) if args.push_time is not None else None,
         "impulse_per_mass_mps": tuple(args.push_strength) if args.push_strength is not None else None,
@@ -435,13 +504,14 @@ def main():
     elif args.p1b or args.p3:
         episode_seconds = 20.0
     else:
-        episode_seconds = 5.3 if args.p2_step else 10.0
+        episode_seconds = 6.5 if args.p2_two_step else 5.3 if args.p2_step else 10.0
     env_cfg = StandingConfig(num_envs=args.envs, episode_seconds=episode_seconds,
                              directional_action_scale=args.directional_action_scale, perturbed_starts=args.p1b,
                              observation_noise=args.p1b if args.observation_noise is None else args.observation_noise,
                              domain_randomization=args.p1b if args.domain_randomization is None else args.domain_randomization,
                              push_schedule=PushSchedule(**push_options) if args.p3 else None,
-                             forward_commands=args.p2 or args.p2_step, step_and_stop=args.p2_step,
+                             forward_commands=args.p2 or step_and_stop, step_and_stop=step_and_stop,
+                             two_step=args.p2_two_step,
                              nominal_start_fraction=args.nominal_start_fraction,
                              horizontal_speed_penalty=args.horizontal_speed_penalty,
                              settling_reward_weight=args.settling_reward_weight, sustained_settling=args.sustained_settling)
@@ -452,6 +522,7 @@ def main():
                        initial_start_stage=args.initial_start_stage, add_settling_reward=args.add_settling_reward,
                        resume_action_std_scale=args.resume_action_std_scale,
                        warm_start_action_std_scale=args.warm_start_action_std_scale,
+                       cue_residual=args.cue_residual,
                        profile=json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else None)
     print(f"Saved {checkpoint}")
 

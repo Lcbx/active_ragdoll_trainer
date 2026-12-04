@@ -90,6 +90,9 @@ def _sampled_policy(policy, device, seed, std_scale=1.0):
     import torch
 
     rng = torch.Generator(device=device).manual_seed(seed)
+    sample_with_generator = getattr(policy, "sample_with_generator", None)
+    if sample_with_generator is not None:
+        return lambda obs: sample_with_generator(obs, rng, std_scale)
 
     def sample(obs):
         # The supported RSL-RL Gaussian uses the MLP output as its mean.
@@ -280,6 +283,7 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
     from rsl_rl.models import MLPModel
     import torch
 
+    from physical_actors.actors.cue_residual import CUE_RESIDUAL_ACTOR, CueResidualActor, cue_command_start
     from physical_actors.envs.standing import StandingEnv
 
     versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
@@ -299,10 +303,16 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
         cfg = StandingConfig(**{key: value for key, value in recorded["task"].items() if key != "push_schedule"})
         model_cfg = dict(identity["ppo"]["actor"])
         groups = identity["ppo"]["obs_groups"]
-        if (groups["actor"] != ["actor"] or model_cfg.pop("class_name") != "MLPModel"
+        actor_type = model_cfg.pop("class_name")
+        if (groups["actor"] != ["actor"] or actor_type not in ("MLPModel", CUE_RESIDUAL_ACTOR)
                 or model_cfg["distribution_cfg"]["class_name"] != "GaussianDistribution"
                 or model_cfg.get("network_cfg") is not None):
             raise ValueError("expected the nominal standing MLP with proprioceptive actor observations")
+        actor_class = MLPModel
+        if actor_type == CUE_RESIDUAL_ACTOR:
+            if not cfg.step_and_stop or model_cfg.get("command_start") != cue_command_start(recorded):
+                raise ValueError("cue-residual actor does not match the recorded step-and-stop observation layout")
+            actor_class = CueResidualActor
     if scenario != "recorded":
         varied = scenario in ("varied", "varied-clean", "varied-kick")
         randomized = scenario == "varied"
@@ -326,7 +336,7 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
         policy_name = "zero_action"
         if checkpoint is not None:
             check_contract(env.contract, recorded, scenario_override=scenario != "recorded")
-            policy = MLPModel(env.get_observations(), groups, "actor", env.num_actions, **model_cfg)
+            policy = actor_class(env.get_observations(), groups, "actor", env.num_actions, **model_cfg)
             policy.load_state_dict(state["actor_state_dict"], strict=True)
             policy = policy.to(env.device).eval()
             policy_name = str(checkpoint.resolve())

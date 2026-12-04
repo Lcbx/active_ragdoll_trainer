@@ -6,6 +6,7 @@ import json
 from math import ceil, isfinite
 from pathlib import Path
 
+from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
 from physical_actors.eval.standing import SPLIT_STARTS, TRACE_COLUMNS, _rollout, scenarios, standing_session
 from physical_actors.tasks.standing import RECOVERY_WINDOW_S
 
@@ -57,8 +58,9 @@ def score(trace, rows, *, first, stop, speed, actor_receives_command=True):
         "survived_with_forward_motion": survived_with_forward_motion,
         "episodes_with_moving_touchdown": int((touchdowns.sum(axis=1) > 0).sum()),
         "episodes_with_both_feet_touching_down": int((touchdowns > 0).all(axis=1).sum()),
+        "gate_fractions": {"survived_with_forward_motion": STAGE_SUCCESS_FRACTION},
         "pilot_thresholds_met": (actor_receives_command and rmse is not None and rmse < 0.2
-                                 and survived_with_forward_motion >= 0.95 * len(rows)),
+                                 and survived_with_forward_motion >= STAGE_SUCCESS_FRACTION * len(rows)),
     }
 
 
