@@ -2,8 +2,8 @@
 
 import argparse
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
-from hashlib import sha256
 from importlib.metadata import version
 import json
 from math import ceil, cos, pi, sin
@@ -11,7 +11,9 @@ from pathlib import Path
 from random import Random
 from statistics import mean
 
+from physical_actors.checkpoints import Checkpoint, load_checkpoint
 from physical_actors.envs.disturbance import apply_link_forces
+from physical_actors.eval.outcomes import FELL, OUTCOME_NAMES, SURVIVED, outcome_codes
 from physical_actors.tasks.standing import (
     DOMAIN_RANGES, LEGACY_SETTLING_RAMP, RECOVERY_SPEED_MPS, RECOVERY_TILT_DEG, RECOVERY_WINDOW_S,
     START_STAGES, StandingConfig,
@@ -138,7 +140,7 @@ def _ankle_feedback(env):
 
 def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, track_support=False,
                   trace=None, trace_columns=TRACE_COLUMNS, live=False, kick_time_seconds=None,
-                  kick_conditions=None, trace_feet=False):
+                  kick_conditions=None, trace_feet=False, trace_include_falls=True):
     """Advance one control interval per iteration and return scored rows on completion."""
     import torch
 
@@ -155,7 +157,6 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
     active = torch.ones(env.num_envs, device=env.device, dtype=torch.bool)
     steps = torch.zeros_like(active, dtype=torch.long)
     measured = torch.zeros_like(steps)
-    # 0 active, 1 timeout (survived), 2 fell, 3 simulator fault, 4 invalid policy action.
     outcome = torch.zeros_like(steps)
     sums = torch.zeros((env.num_envs, len(METRICS)), device=env.device)
     zero = torch.zeros_like(env.previous_action)
@@ -163,6 +164,8 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
     if trace is not None:
         start_xy = env.robot.get_links_pos([env.root])[:, 0, :2].clone()
     trace_options = {"collect_trace": True} if trace is not None or track_support else {}
+    if trace is not None and trace_feet:
+        trace_options["collect_foot_positions"] = True
     if track_support:
         supported_window = torch.ones_like(active)
     if live:
@@ -197,6 +200,7 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
         fault = sample["simulation_fault"]
         invalid = sample["invalid_action"]
         valid = active & ~fault & ~invalid
+        end = outcome_codes(fault, invalid, extras["time_outs"])
         if trace is not None:
             trace_sample = {
                 **sample, **extras["standing_trace"],
@@ -204,11 +208,11 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
                 "action_clipped_fraction": (actions.abs() > 1).float().mean(dim=1),
             }
             if trace_feet:
-                # Terminal slots have already been reset. Their foot positions are unavailable.
-                feet_xy = env.robot.get_links_pos(env.feet)[..., :2].masked_fill(done[:, None, None], torch.nan)
-                trace_sample.update(zip(FOOT_POSITION_COLUMNS, feet_xy.flatten(1).unbind(dim=1), strict=True))
+                feet_xy = extras["foot_xy"].flatten(1).unbind(dim=1)
+                trace_sample.update(zip(FOOT_POSITION_COLUMNS, feet_xy, strict=True))
             frame = torch.stack([trace_sample[key] for key in trace_columns], dim=1)
-            trace[step_index] = torch.where(valid[:, None], frame, torch.nan)
+            trace_valid = valid if trace_include_falls else valid & ~(done & (end == FELL))
+            trace[step_index] = torch.where(trace_valid[:, None], frame, torch.nan)
         values = torch.stack([sample[key] for key in METRICS], dim=1)
         sums += torch.where(valid[:, None], values, 0)
         measured += valid
@@ -231,7 +235,6 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
             longest_quiet_streak = torch.maximum(longest_quiet_streak, quiet_streak)
             first_settled = torch.where((first_settled == 0) & (quiet_streak >= recovery_steps),
                                         step_index + 1 - kick_step, first_settled)
-        end = torch.where(fault, 3, torch.where(invalid, 4, torch.where(extras["time_outs"], 1, 2)))
         outcome = torch.where(active & done, end, outcome)
         active &= ~done
         if not active.any():
@@ -242,14 +245,13 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
 
     # Slip is integrated distance. Other metrics are means over measured control steps.
     sums[:, :-1] /= measured.clamp_min(1)[:, None]
-    names = ("active", "survived", "fell", "simulation_fault", "invalid_action")
     recovery = [{} for _ in trials]
     if kick:
         recovery = [
             {"kick_heading_rad": heading,
-             "recovered": end == 1 and tilt < RECOVERY_TILT_DEG and speed < RECOVERY_SPEED_MPS,
-             "final_window_peak_tilt_deg": tilt if end == 1 else None,
-             "final_window_peak_pelvis_horizontal_speed_mps": speed if end == 1 else None}
+             "recovered": end == SURVIVED and tilt < RECOVERY_TILT_DEG and speed < RECOVERY_SPEED_MPS,
+             "final_window_peak_tilt_deg": tilt if end == SURVIVED else None,
+             "final_window_peak_pelvis_horizontal_speed_mps": speed if end == SURVIVED else None}
             for heading, end, (tilt, speed) in zip(angles, outcome.tolist(), final_window_peak.tolist(), strict=True)
         ]
     if track_settling:
@@ -260,9 +262,9 @@ def rollout_steps(env, policy, trials, *, kick=False, track_settling=False, trac
                        final_quiet_streak_seconds=final * env.dt)
     if track_support:
         for row, supported, end in zip(recovery, supported_window.tolist(), outcome.tolist(), strict=True):
-            row["supported_recovery"] = supported and end == 1
+            row["supported_recovery"] = supported and end == SURVIVED
     return [
-        {"seed": seed, "start_yaw_rad": yaw, "outcome": names[end],
+        {"seed": seed, "start_yaw_rad": yaw, "outcome": OUTCOME_NAMES[end],
          "duration_seconds": step * env.dt, "measured_steps": count, "max_pelvis_drift_m": drift,
          **kick_result,
          **dict(zip(METRICS, values if count else [None] * len(METRICS)))}
@@ -293,7 +295,6 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
     """Open the same policy and simulator for live playback and batched evaluation."""
     import genesis as gs
     from rsl_rl.models import MLPModel
-    import torch
 
     from physical_actors.actors.cue_residual import CUE_RESIDUAL_ACTOR, CueResidualActor, cue_command_start
     from physical_actors.envs.standing import StandingEnv
@@ -301,15 +302,12 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
     versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
     cfg = StandingConfig()
     if checkpoint is not None:
-        checkpoint = Path(checkpoint)
-        state = torch.load(checkpoint, weights_only=True, map_location="cpu")
-        contract_bytes = (checkpoint.parent / "contract.json").read_bytes()
+        loaded = checkpoint if isinstance(checkpoint, Checkpoint) else load_checkpoint(checkpoint)
+        checkpoint, state = loaded.path, loaded.state
+        recorded = deepcopy(loaded.contract)
         identity = state["identity"]
-        if sha256(contract_bytes).hexdigest() != identity["contract_sha256"]:
-            raise ValueError("checkpoint and contract.json do not match")
         if any(identity["versions"][name] != versions[name] for name in ("genesis-world", "rsl-rl-lib")):
             raise ValueError("checkpoint Genesis or RSL-RL version differs from evaluation")
-        recorded = json.loads(contract_bytes)
         if allow_fall_policy:
             recorded.pop("fall_protection", None)
         if recorded["task"].get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & recorded["task"].keys():

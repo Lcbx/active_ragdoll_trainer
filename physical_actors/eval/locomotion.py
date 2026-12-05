@@ -1,11 +1,11 @@
 """Paired P2 start, forward motion and stop replay on flat ground."""
 
 import argparse
-from hashlib import sha256
 import json
 from math import ceil, isfinite
 from pathlib import Path
 
+from physical_actors.checkpoints import file_sha256
 from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
 from physical_actors.eval.standing import SPLIT_STARTS, TRACE_COLUMNS, _rollout, scenarios, standing_session
 from physical_actors.tasks.standing import RECOVERY_WINDOW_S
@@ -91,7 +91,7 @@ def evaluate(checkpoint, *, backend="cpu", split="val", episodes=64, speed=0.3, 
         rows = _rollout(env, policy, trials, track_support=True, trace=trace, trace_columns=LOCOMOTION_COLUMNS)
         trace = trace.cpu().numpy()
         report = {
-            "checkpoint": name, "checkpoint_sha256": sha256(Path(checkpoint).read_bytes()).hexdigest(),
+            "checkpoint": name, "checkpoint_sha256": file_sha256(checkpoint),
             "checkpoint_iteration": iteration, "versions": versions, "backend": gs.backend.name,
             "split": split, "control_dt_s": env.dt, "control_steps": env.max_episode_length,
             "start_step": first, "stop_step": stop, "forward_speed_mps": speed,

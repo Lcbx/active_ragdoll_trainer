@@ -2,34 +2,24 @@
 
 import argparse
 import json
-from pathlib import Path
-import tempfile
-
-from .rig import write_rig
+from .genesis import build_grounded_humanoid, genesis_session, motor_dofs, set_motor_parameters
 
 
 def run(*, backend="cpu", steps=60):
-    import genesis as gs
     import torch
 
     if steps < 1:
         raise ValueError("steps must be positive")
-    gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], logging_level="warning")
-    with tempfile.TemporaryDirectory(prefix="physical-actor-rig-") as directory:
-        metadata = write_rig(directory)
-        scene = gs.Scene(sim_options=gs.options.SimOptions(dt=1 / 120),
-                         rigid_options=gs.options.RigidOptions(enable_self_collision=True), show_viewer=False)
-        scene.add_entity(gs.morphs.Plane())
-        robot = scene.add_entity(gs.morphs.MJCF(file=str(Path(directory) / "humanoid.xml")))
-        scene.build(n_envs=2)
+    with genesis_session(backend) as gs:
+        scene, _, robot, metadata, _ = build_grounded_humanoid(
+            2, gs.options.SimOptions(dt=1 / 120), gs.options.RigidOptions(enable_self_collision=True)
+        )
         joints = metadata["joints"]
-        indices = [robot.get_joint(joint["name"]).dof_start - robot.dof_start for joint in joints]
+        indices = motor_dofs(robot, joints)
         kp = torch.tensor([joint["kp"] for joint in joints], device=gs.device)
         kd = torch.tensor([joint["kd"] for joint in joints], device=gs.device)
         caps = torch.tensor([joint["torque_cap"] for joint in joints], device=gs.device)
-        robot.set_dofs_kp(kp, indices)
-        robot.set_dofs_kv(kd, indices)
-        robot.set_dofs_force_range(-caps, caps, indices)
+        set_motor_parameters(robot, indices, kp, kd, caps)
         initial = robot.get_qpos().clone()
         target = torch.tensor([joint["neutral"] for joint in joints], device=gs.device).repeat(2, 1)
         target[0, 0] = -0.3

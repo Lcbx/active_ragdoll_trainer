@@ -6,10 +6,7 @@ anatomical directions, ground contacts, or performance under gravity.
 
 import argparse
 import json
-from pathlib import Path
-import tempfile
-
-from .rig import write_rig
+from .genesis import genesis_session, humanoid_mjcf, motor_dofs, set_motor_parameters
 
 
 def probe_targets(joints, magnitude, margin=0.02):
@@ -49,28 +46,23 @@ def settling_times(samples, dt, tolerance=0.05):
 
 
 def run(*, backend="cpu", steps=60, magnitude=0.2, kd_scale=1.0):
-    import genesis as gs
     import torch
 
     if steps < 1 or not 0 < kd_scale < float("inf"):
         raise ValueError("steps and kd_scale must be positive and finite")
-    gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], logging_level="warning")
-    with tempfile.TemporaryDirectory(prefix="physical-actor-motors-") as directory:
-        metadata = write_rig(directory)
+    with genesis_session(backend) as gs, humanoid_mjcf() as (mjcf, metadata):
         joints = metadata["joints"]
         offsets = probe_targets(joints, magnitude)
         scene = gs.Scene(sim_options=gs.options.SimOptions(dt=1 / 120, gravity=(0, 0, 0)),
                          rigid_options=gs.options.RigidOptions(enable_self_collision=False), show_viewer=False)
-        robot = scene.add_entity(gs.morphs.MJCF(file=str(Path(directory) / "humanoid.xml")))
+        robot = scene.add_entity(gs.morphs.MJCF(file=str(mjcf)))
         scene.build(n_envs=2 * len(joints))
-        indices = [robot.get_joint(joint["name"]).dof_start - robot.dof_start for joint in joints]
+        indices = motor_dofs(robot, joints)
         neutral = torch.tensor([joint["neutral"] for joint in joints], device=gs.device)
         kp = torch.tensor([joint["kp"] for joint in joints], device=gs.device)
         kd = torch.tensor([joint["kd"] * kd_scale for joint in joints], device=gs.device)
         caps = torch.tensor([joint["torque_cap"] for joint in joints], device=gs.device)
-        robot.set_dofs_kp(kp, indices)
-        robot.set_dofs_kv(kd, indices)
-        robot.set_dofs_force_range(-caps, caps, indices)
+        set_motor_parameters(robot, indices, kp, kd, caps)
         target = neutral.repeat(2 * len(joints), 1)
         rows = torch.arange(2 * len(joints), device=gs.device)
         columns = rows // 2

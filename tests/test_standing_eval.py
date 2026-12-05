@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from physical_actors.eval.standing import METRICS, TRACE_COLUMNS, _rollout, _sampled_policy, check_contract, scenarios
+from physical_actors.eval.standing import (
+    FOOT_POSITION_COLUMNS, METRICS, TRACE_COLUMNS, _rollout, _sampled_policy, check_contract, scenarios,
+)
 from physical_actors.tasks.standing import LEGACY_SETTLING_RAMP
 from physical_actors.train import standing as training
 from physical_actors.train.standing import _rescale_action_std, _resolve_seed, _resume_contract_hashes
@@ -300,7 +302,8 @@ def test_sampled_policy_uses_checkpoint_gaussian_and_ignores_reset_rng():
             assert torch.equal(sample(obs), actions)
 
 
-def test_trace_keeps_terminal_state_and_masks_resets():
+@pytest.mark.parametrize("include_falls", [True, False])
+def test_trace_keeps_terminal_state_and_masks_resets(include_falls):
     torch = pytest.importorskip("torch")
 
     class StubEnv:
@@ -316,8 +319,8 @@ def test_trace_keeps_terminal_state_and_masks_resets():
         def get_observations(self):
             return None
 
-        def step(self, actions, *, collect_metrics, collect_trace):
-            assert collect_metrics and collect_trace
+        def step(self, actions, *, collect_metrics, collect_trace, collect_foot_positions):
+            assert collect_metrics and collect_trace and collect_foot_positions
             self.step_index += 1
             assert torch.equal(actions[0], torch.tensor([1.5, 0.0]) if self.step_index == 1 else torch.zeros(2))
             sample = {key: torch.zeros(2) for key in METRICS}
@@ -330,15 +333,52 @@ def test_trace_keeps_terminal_state_and_masks_resets():
             timeout = torch.tensor([False, self.step_index == 2])
             return None, None, torch.tensor([True, bool(timeout[1])]), {
                 "time_outs": timeout, "standing_metrics": sample, "standing_trace": detail,
+                "foot_xy": torch.full((2, 2, 2), float(self.step_index)),
             }
 
     def policy(_obs):
         return torch.tensor([[1.5, 0.0], [0.0, 0.0]])
 
-    trace = torch.full((2, 2, len(TRACE_COLUMNS)), torch.nan)
-    rows = _rollout(StubEnv(), policy, scenarios("val", 2), trace=trace)
+    columns = TRACE_COLUMNS + FOOT_POSITION_COLUMNS
+    trace = torch.full((2, 2, len(columns)), torch.nan)
+    rows = _rollout(StubEnv(), policy, scenarios("val", 2), trace=trace, trace_columns=columns,
+                    trace_feet=True, trace_include_falls=include_falls)
     assert [row["outcome"] for row in rows] == ["fell", "survived"]
-    for column, expected in (("pelvis_displacement_m", 5.0), ("action_clipped_fraction", 0.5), ("failed_tilt", 1.0)):
-        assert trace[0, 0, TRACE_COLUMNS.index(column)] == expected
+    if include_falls:
+        for column, expected in (("pelvis_displacement_m", 5.0), ("action_clipped_fraction", 0.5), ("failed_tilt", 1.0)):
+            assert trace[0, 0, columns.index(column)] == expected
+        assert trace[0, 0, -len(FOOT_POSITION_COLUMNS):].tolist() == [1.0] * len(FOOT_POSITION_COLUMNS)
+    else:
+        assert trace[0, 0].isnan().all()
     assert trace[1, 0].isnan().all()
     assert trace[:, 1].isfinite().all()
+    assert trace[1, 1, -len(FOOT_POSITION_COLUMNS):].tolist() == [2.0] * len(FOOT_POSITION_COLUMNS)
+
+
+def test_failed_checkpoint_save_leaves_previous_state_and_cleans_temp_file(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    torch = pytest.importorskip("torch")
+    from physical_actors.checkpoints import encode_contract, load_checkpoint, save_state
+
+    checkpoint = tmp_path / "model.pt"
+    contract_path = tmp_path / "contract.json"
+    encoded = encode_contract({"actor": "humanoid_v0"})
+    contract_path.write_bytes(encoded)
+    state = {"iter": 1, "identity": {"contract_sha256": sha256(encoded).hexdigest()}}
+    save_state(checkpoint, state)
+
+    def fail(_state, path):
+        path.write_bytes(b"partial")
+        raise OSError("checkpoint write failed")
+
+    monkeypatch.setattr(torch, "save", fail)
+    with pytest.raises(OSError, match="checkpoint write failed"):
+        save_state(checkpoint, {**state, "iter": 2})
+    assert set(tmp_path.iterdir()) == {checkpoint, contract_path}
+    loaded = load_checkpoint(checkpoint)
+    assert loaded.state == state
+    assert loaded.contract == {"actor": "humanoid_v0"}
+    contract_path.write_bytes(encoded + b"\n")
+    with pytest.raises(ValueError, match="do not match"):
+        load_checkpoint(checkpoint)

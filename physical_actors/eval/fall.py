@@ -1,7 +1,6 @@
 """Compare paired passive, neutral-PD and frozen-policy falls from screened poses."""
 
 import argparse
-from hashlib import file_digest
 from itertools import product
 import json
 from math import ceil, isfinite
@@ -9,9 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
+from physical_actors.checkpoints import file_sha256, load_checkpoint
 from physical_actors.eval.contact_drop import calibrate
 from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
 from physical_actors.eval.standing import standing_session
+from physical_actors.refs.walking import load_walking_reset_bank
 from physical_actors.tasks.fall import (
     CHEST_PEAK_N, CONTACT_THRESHOLD_N, EVALUATION_SPLITS, HARD_CONTACT_N, HEAD_PEAK_N, HEAD_WINDOW_NS,
     IMPACT_WINDOW_S, PASSIVE_STEPS, PILOT_SECONDS, SETTLED_SPEED_MPS, SETTLED_WINDOW_S, headings,
@@ -25,11 +26,6 @@ LATERAL_MIN_MPS = 0.5
 LATERAL_TO_FORWARD_RATIO = 1.2
 # Directions in the rig's world frame for the floor-aligned reference poses.
 DIRECTIONS = {"forward": (0, 1, 0), "backward": (0, -1, 0), "left": (-1, 0, 0), "right": (1, 0, 0)}
-
-
-def _digest(path):
-    with Path(path).open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
 
 
 def _handoff(env, ids, count):
@@ -288,7 +284,7 @@ def _pilot_gate(rows, calibrated):
                 passed={mode: all(cell["controllers"][mode]["passed"] for cell in cells) for mode in modes})
 
 
-def evaluate(checkpoint, reference, *, backend, frames, strengths, passive_intervals, seconds, calibration,
+def evaluate(checkpoint, reference, *, backend, frames, strengths, passive_intervals, seconds, calibration=None,
              pilot_split=None, leg_gain_scales=(), lateral_leg_gain=None):
     _validate_leg_gain_scales(leg_gain_scales)
     if lateral_leg_gain is not None:
@@ -298,7 +294,7 @@ def evaluate(checkpoint, reference, *, backend, frames, strengths, passive_inter
 
     from physical_actors.envs.fall import screened_poses
 
-    checkpoint = Path(checkpoint)
+    checkpoint = load_checkpoint(checkpoint)
     directions = DIRECTIONS
     heading_offset = 0.0
     if pilot_split is not None:
@@ -307,18 +303,16 @@ def evaluate(checkpoint, reference, *, backend, frames, strengths, passive_inter
         frames, heading_offset, strengths = EVALUATION_SPLITS[pilot_split]
         directions = headings(heading_offset)
         passive_intervals, seconds = PASSIVE_STEPS, PILOT_SECONDS
-    recorded_fall = json.loads((checkpoint.parent / "contract.json").read_bytes()).get("fall_protection")
-    if recorded_fall is not None and recorded_fall["reference_sha256"] != _digest(reference):
-        raise ValueError("the P4a protection checkpoint requires its recorded reference bank")
+    recorded_fall = checkpoint.contract.get("fall_protection")
     neutral_residual_rad = None if recorded_fall is None else recorded_fall.get("neutral_residual_rad")
     validate_neutral_residual_rad(neutral_residual_rad)
     if not isfinite(seconds) or seconds < SETTLED_WINDOW_S:
         raise ValueError("the post-handoff horizon must contain the full settling window")
     if any(not isfinite(s) or s <= 0 for s in strengths) or any(t < 1 for t in passive_intervals):
         raise ValueError("kick strengths and passive step counts must be positive")
+    reset_bank = load_walking_reset_bank(reference)
     if frames is None:
-        with np.load(reference, allow_pickle=False) as archive:
-            frames = np.flatnonzero(archive["reset_eligible"]).tolist()
+        frames = reset_bank.frames
     conditions = list(product(frames, directions, strengths))
     if (not conditions or not passive_intervals or len(set(conditions)) != len(conditions)
             or len(set(passive_intervals)) != len(passive_intervals)):
@@ -329,6 +323,8 @@ def evaluate(checkpoint, reference, *, backend, frames, strengths, passive_inter
         modes += (LATERAL_LEG_MODE,)
     trials = [(i, 0.0) for i in range(len(conditions) * len(modes))]
     results = []
+    if calibration is None:
+        calibration = calibrate(backend=backend, dt=checkpoint.contract["physics_dt"])
     with standing_session(trials, checkpoint=checkpoint, ankle_feedback=False, episode_seconds=seconds,
                           backend=backend, scenario="nominal",
                           allow_fall_policy=True, batch_dofs_info=len(modes) > len(CONTROLLERS)) as (
@@ -340,7 +336,7 @@ def evaluate(checkpoint, reference, *, backend, frames, strengths, passive_inter
                 or calibration["physics_dt_s"] != dt or calibration["substeps"] != 1):
             raise ValueError("contact calibration must match the resolved backend, Genesis release and physics interval")
         calibrated = calibration["passed"]
-        eligible, bank = screened_poses(reference, env)
+        eligible, bank = screened_poses(reset_bank, env)
         if any(frame not in eligible for frame in frames):
             raise ValueError("requested frame did not pass the Walking reset screen")
         poses = bank[[eligible.index(frame) for frame, _, _ in conditions]]
@@ -389,8 +385,8 @@ def evaluate(checkpoint, reference, *, backend, frames, strengths, passive_inter
                     case["lateral_leg_gain_scale"] = lateral_scales[i]
                 results.append(case)
             print(f"{passive_steps} passive steps: {len(conditions)} paired falls complete", flush=True)
-        report = dict(clip="Walking", checkpoint=name, checkpoint_sha256=_digest(checkpoint),
-                    checkpoint_iteration=iteration, reference_sha256=_digest(reference),
+        report = dict(clip="Walking", checkpoint=name, checkpoint_sha256=file_sha256(checkpoint.path),
+                    checkpoint_iteration=iteration, reference=str(reference),
                     rig_sha256=env.contract["mjcf_sha256"], versions=versions, backend=gs.backend.name,
                     requested_backend=backend, device=str(env.device), physics_dt_s=dt, control_dt_s=env.dt,
                     post_handoff_seconds=steps * dt, contact_threshold_n=CONTACT_THRESHOLD_N,
@@ -441,11 +437,9 @@ def main():
             _validate_leg_gain_scales((args.lateral_leg_gain,))
     except ValueError as error:
         parser.error(str(error))
-    contract = json.loads((args.checkpoint.parent / "contract.json").read_bytes())
-    calibration = calibrate(backend=args.backend, dt=contract["physics_dt"])
     report = evaluate(args.checkpoint, args.reference, backend=args.backend, frames=args.frames,
                       strengths=args.strengths, passive_intervals=args.passive_steps, seconds=args.seconds,
-                      calibration=calibration, pilot_split=args.pilot_split, leg_gain_scales=args.leg_gain_scales,
+                      pilot_split=args.pilot_split, leg_gain_scales=args.leg_gain_scales,
                       lateral_leg_gain=args.lateral_leg_gain)
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)

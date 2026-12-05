@@ -6,9 +6,11 @@ from importlib.metadata import version
 from itertools import product
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from physical_actors.actors.humanoid.genesis import genesis_session
 from physical_actors.tasks.fall import (
     EVALUATION_SPLITS, PASSIVE_STEPS, PILOT_SECONDS, PILOT_SPLITS, headings, leg_joint_indices,
 )
@@ -253,7 +255,6 @@ def _reproduce(screen, ids, poses, posture):
 
 
 def generate(reference, output, *, backend="gpu", seed=0, batch=1024, quotas=None):
-    import genesis as gs
     import torch
 
     from physical_actors.envs.fall import screened_poses
@@ -266,10 +267,13 @@ def generate(reference, output, *, backend="gpu", seed=0, batch=1024, quotas=Non
     if seed < 0 or set(quotas) != set(QUOTAS) or min(quotas.values()) < 1:
         raise ValueError("seed must be nonnegative and every split must have a positive quota")
     output = Path(output)
-    output.mkdir(parents=True, exist_ok=False)
-    gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], logging_level="warning")
-    try:
-        with torch.no_grad():
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".fallen-bank-", dir=output.parent) as scratch:
+        staged = Path(scratch) / "bank"
+        staged.mkdir()
+        with genesis_session(backend) as gs, torch.no_grad():
             env = StandingEnv(StandingConfig(num_envs=batch), batch_dofs_info=True)
             screen = FallenScreen(env)
             frames, bank = screened_poses(reference, env)
@@ -289,11 +293,12 @@ def generate(reference, output, *, backend="gpu", seed=0, batch=1024, quotas=Non
             seen = set()
             for index, split in enumerate(QUOTAS):
                 rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
-                manifest["splits"][split] = _generate_split(screen, frames, bank, split, quotas[split], rng, seen, output)
-            (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-            return manifest
-    finally:
-        gs.destroy()
+                manifest["splits"][split] = _generate_split(screen, frames, bank, split, quotas[split], rng, seen, staged)
+            (staged / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        if output.exists():
+            raise FileExistsError(output)
+        staged.rename(output)
+    return manifest
 
 
 def _generate_split(screen, frames, bank, split, quota, rng, seen, output):

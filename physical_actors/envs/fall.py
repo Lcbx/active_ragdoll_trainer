@@ -1,35 +1,27 @@
 """Reset and motor handoff primitives for the humanoid fall task."""
 
-import numpy as np
 import torch
 
 from physical_actors.envs.disturbance import apply_link_forces
 from physical_actors.envs.standing import StandingEnv
+from physical_actors.refs.walking import WalkingResetBank, load_walking_reset_bank
 from physical_actors.tasks.fall import (
     CONTACT_THRESHOLD_N, HEAD_WINDOW_NS, PASSIVE_STEPS, PILOT_SPLITS, SETTLED_SPEED_MPS,
     chest_descent_cost, headings, peak_penalty_terms, reward_weights, validate_neutral_residual_rad,
 )
 
 
-def screened_poses(path, env):
-    """Load screened poses for the active rig and verify their joint state."""
-    with np.load(path, allow_pickle=False) as archive:
-        names = [joint["name"] for joint in env.contract["joints"]]
-        if (archive["rig_sha256"].item() != env.contract["mjcf_sha256"]
-                or archive["joint_names"].tolist() != names
-                or env.joint_qpos != list(range(7, 7 + len(names)))):
-            raise ValueError("Walking reference does not match the active rig and joint order")
-        poses, mask = archive["reset_qpos"], archive["reset_eligible"]
-    if poses.ndim != 2 or poses.shape[1] != len(names) + 7 or mask.shape != (len(poses),) or mask.dtype != bool:
-        raise ValueError("invalid Walking reset bank")
-    frames = np.flatnonzero(mask)
-    if not len(frames):
-        raise ValueError("Walking reset bank contains no eligible poses")
-    poses = env.neutral.new_tensor(poses[frames])
+def screened_poses(reference, env):
+    """Bind the Walking bank to the active simulator's joint layout and dtype."""
+    bank = reference if isinstance(reference, WalkingResetBank) else load_walking_reset_bank(reference)
+    bank.check_rig(env.contract)
+    if env.joint_qpos != list(range(7, 7 + len(bank.joint_names))):
+        raise ValueError("Walking reference does not match the active rig and joint order")
+    poses = env.neutral.new_tensor(bank.poses)
     if (not poses.isfinite().all() or not torch.allclose(poses[:, 3:7].norm(dim=1), torch.ones_like(poses[:, 0]))
             or ((poses[:, 7:] < env.low - 1e-6) | (poses[:, 7:] > env.high + 1e-6)).any()):
         raise ValueError("screened poses contain invalid states or exceed mechanical joint limits")
-    return frames.tolist(), poses
+    return bank.frames, poses
 
 
 def reset_passive(env, ids, poses):
@@ -94,10 +86,6 @@ class FallEnv(StandingEnv):
         self.reset_all()
 
     def _reset(self, ids, *, yaw=None, trial_seeds=None):
-        # StandingEnv initializes its scene before the fall bank is available.
-        if not hasattr(self, "fall_rng"):
-            super()._reset(ids, yaw=yaw, trial_seeds=trial_seeds)
-            return
         if yaw is not None or trial_seeds is not None:
             raise ValueError("fall resets sample from the configured pose and kick banks")
         self._reset_fall(ids)

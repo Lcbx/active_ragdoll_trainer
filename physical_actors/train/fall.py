@@ -8,8 +8,8 @@ from importlib.metadata import version
 import json
 from pathlib import Path
 
+from physical_actors.checkpoints import encode_contract, file_sha256, load_checkpoint, save_state
 from physical_actors.eval.contact_drop import calibrate
-from physical_actors.eval.fall import _digest
 from physical_actors.eval.standing import check_contract
 from physical_actors.tasks.fall import (
     CHEST_DESCENT, CHEST_PEAK_N, CONTACT_THRESHOLD_N, HEAD_PEAK_N, HEAD_WINDOW_NS, IMPACT_WINDOW_S,
@@ -35,15 +35,14 @@ def train(output, *, source, reference, backend, seed, num_envs, iterations, ste
     ppo = ppo_config(steps, learning_rate=learning_rate, schedule="fixed")
     if num_envs * steps % ppo["algorithm"]["num_mini_batches"]:
         raise ValueError("rollout size must be divisible by the number of PPO mini-batches")
-    source_bytes = (source.parent / "contract.json").read_bytes()
-    state = torch.load(source, weights_only=True, map_location="cpu")
+    mismatch = "warm start requires the matching standing contract and PPO actor"
+    checkpoint = load_checkpoint(source, mismatch=mismatch)
+    state, source_contract = checkpoint.state, checkpoint.contract
     identity = state["identity"]
     versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
-    if (sha256(source_bytes).hexdigest() != identity["contract_sha256"]
-            or any(identity["versions"][name] != versions[name] for name in ("genesis-world", "rsl-rl-lib"))
+    if (any(identity["versions"][name] != versions[name] for name in ("genesis-world", "rsl-rl-lib"))
             or identity["ppo"]["actor"] != ppo["actor"] or identity["ppo"]["obs_groups"] != ppo["obs_groups"]):
-        raise ValueError("warm start requires the matching standing contract and PPO actor")
-    source_contract = json.loads(source_bytes)
+        raise ValueError(mismatch)
     cfg = replace(StandingConfig(**source_contract["task"]), num_envs=num_envs, episode_seconds=PILOT_SECONDS)
     calibration = calibrate(backend=backend, dt=cfg.physics_dt)
     if not calibration["passed"]:
@@ -56,7 +55,7 @@ def train(output, *, source, reference, backend, seed, num_envs, iterations, ste
                       neutral_residual_rad=neutral_residual_rad)
         check_contract(env.contract, source_contract)
         contract = dict(env.contract, fall_protection={
-            "version": 2, "reference_sha256": _digest(reference), "clip": "Walking",
+            "version": 2, "reference_sha256": file_sha256(reference), "clip": "Walking",
             "training_split": PILOT_SPLITS["train"], "passive_physics_steps": PASSIVE_STEPS,
             "contact_threshold_n": CONTACT_THRESHOLD_N, "head_peak_n": HEAD_PEAK_N,
             "chest_peak_n": CHEST_PEAK_N, "head_window_ns": HEAD_WINDOW_NS,
@@ -67,24 +66,22 @@ def train(output, *, source, reference, backend, seed, num_envs, iterations, ste
             contract["fall_protection"]["chest_descent"] = CHEST_DESCENT
         if neutral_residual_rad is not None:
             contract["fall_protection"]["neutral_residual_rad"] = neutral_residual_rad
-        encoded = (json.dumps(contract, indent=2, sort_keys=True) + "\n").encode()
+        encoded = encode_contract(contract)
         identity = dict(contract_sha256=sha256(encoded).hexdigest(), ppo=ppo,
                         backend=gs.backend.name, torch_device_type=torch.device(env.device).type, versions=versions)
 
         class FallRunner(OnPolicyRunner):
             def save(self, path, infos=None, *, iteration=None):
                 path = Path(path)
-                tmp = path.with_suffix(".tmp")
                 iteration = self.current_learning_iteration if iteration is None else iteration
-                torch.save(dict(self.alg.save(), iter=iteration, identity=identity, infos=infos), tmp)
-                tmp.replace(path)
+                save_state(path, dict(self.alg.save(), iter=iteration, identity=identity, infos=infos))
                 self.logger.save_model(str(path), iteration)
 
         output.mkdir(parents=True)
         (output / "contract.json").write_bytes(encoded)
         metadata = dict(identity, seed=seed, envs=num_envs, iterations=iterations,
                         transitions=iterations * num_envs * steps, requested_backend=backend,
-                        warm_start=str(source.resolve()), warm_start_sha256=_digest(source),
+                        warm_start=str(source.resolve()), warm_start_sha256=file_sha256(source),
                         warm_start_std_scale=std_scale, calibration=calibration, code=_git_state())
         (output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         runner = FallRunner(env, deepcopy(ppo), str(output), str(env.device))

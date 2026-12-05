@@ -1,13 +1,14 @@
 """Replay a brief forward cue and paired zero-cue trials with mean actions."""
 
 import argparse
-from hashlib import sha256
 import json
 from math import cos, sin
 from pathlib import Path
 from random import Random
 
+from physical_actors.checkpoints import file_sha256
 from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
+from physical_actors.eval.outcomes import OUTCOME_NAMES, PENDING, SURVIVED, outcome_codes
 from physical_actors.eval.standing import SPLIT_STARTS, scenarios, standing_session
 from physical_actors.tasks import step_stop
 from physical_actors.tasks.standing import START_STAGES
@@ -44,7 +45,7 @@ def _replay(env, policy, onsets, cue_steps, after_steps, forward_axis, *, collec
     zero = torch.zeros_like(env.previous_action)
     zero_speed = torch.zeros_like(onsets, dtype=env.neutral.dtype)
     for step in range(int(end.max().item())):
-        active = (outcome == 0) & (step < end)
+        active = (outcome == PENDING) & (step < end)
         if not active.any():
             break
         command = env.commands[:, 1] if env.cfg.forward_commands else zero_speed
@@ -69,14 +70,14 @@ def _replay(env, policy, onsets, cue_steps, after_steps, forward_axis, *, collec
         last = step + 1 == end
         settled |= last & (tracker.quiet_run >= tracker.quiet_steps)
         retained |= last & tracker.retained(forward)
-        status = torch.where(fault, 3, torch.where(invalid, 4, torch.where(usable, 1, 2)))
+        status = outcome_codes(fault, invalid, usable)
         outcome = torch.where(active & (done | last), status, outcome)
         if collect_trace:
             frame = torch.cat((sample["lowest"], forward - tracker.origin, sample["contact"], sample["load"],
                                quiet[:, None], command[:, None]), dim=1)
             traces.append(torch.where((active & ~fault & ~invalid)[:, None], frame, torch.nan))
-    success = prequiet & (outcome == 1) & tracker.completed_landings() & retained & settled
-    quiet_control = prequiet & (outcome == 1) & quiet_without_cue & ~tracker.landings.any(dim=1)
+    success = prequiet & (outcome == SURVIVED) & tracker.completed_landings() & retained & settled
+    quiet_control = prequiet & (outcome == SURVIVED) & quiet_without_cue & ~tracker.landings.any(dim=1)
     return {
         "outcome": outcome.tolist(), "prequiet": prequiet.tolist(), "settled": settled.tolist(),
         "qualified_landings": tracker.landings.tolist(), "loaded": tracker.loaded.tolist(),
@@ -125,7 +126,7 @@ def evaluate(checkpoint, *, backend="cpu", split="val", episodes=64, start_stage
             directions = env.neutral.new_tensor([(-sin(yaw), cos(yaw)) for _, yaw in trials]).repeat(2, 1)
             result, trace = _replay(env, policy, torch.tensor(onsets * 2, device=env.device), cue_steps,
                                     after_steps, directions, collect_trace=trace_output is not None, steps=steps)
-        outcomes = ("incomplete", "survived", "fell", "simulation_fault", "invalid_action")
+        outcomes = ("incomplete", *OUTCOME_NAMES[1:])
         rows = []
         for index, (seed, yaw) in enumerate(trials):
             row = {"seed": seed, "yaw_rad": yaw, "cue_start_step": onsets[index]}
@@ -137,7 +138,7 @@ def evaluate(checkpoint, *, backend="cpu", split="val", episodes=64, start_stage
         cue_success = sum(row["cue"]["success"] for row in rows)
         zero_quiet = sum(row["zero_cue"]["quiet_control"] for row in rows)
         report = {
-            "checkpoint": name, "checkpoint_sha256": sha256(Path(checkpoint).read_bytes()).hexdigest(),
+            "checkpoint": name, "checkpoint_sha256": file_sha256(checkpoint),
             "checkpoint_iteration": iteration, "versions": versions, "backend": gs.backend.name,
             "split": split, "start_stage": start_stage, "pose_only": pose_only, "action_selection": "mean",
             "control_dt_s": env.dt, "schedule": schedule, "actor_receives_command": env.cfg.forward_commands,

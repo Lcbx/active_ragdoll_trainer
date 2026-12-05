@@ -1,13 +1,13 @@
 """Map quiet supported recovery on paired standing starts and horizontal pushes."""
 
 import argparse
-from hashlib import file_digest
 import json
 from math import pi
 from pathlib import Path
 from statistics import median
 
 from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
+from physical_actors.checkpoints import file_sha256
 from physical_actors.eval.standing import (
     FOOT_POSITION_COLUMNS, SPLIT_STARTS, TRACE_COLUMNS, _rollout, kick_window, scenarios, standing_session,
 )
@@ -123,11 +123,9 @@ def evaluate_checkpoint(checkpoint, *, split, backend, start, episode_seconds, c
             kick_step, window = kick_window(env, timing)
             trace.fill_(torch.nan)
             rows = _rollout(env, policy, trials, kick=True, track_support=True, kick_conditions=kicks,
-                            kick_time_seconds=timing, trace=trace, trace_columns=GRID_COLUMNS, trace_feet=True)
+                            kick_time_seconds=timing, trace=trace, trace_columns=GRID_COLUMNS, trace_feet=True,
+                            trace_include_falls=False)
             samples = trace.cpu().numpy()
-            for index, row in enumerate(rows):
-                if row["outcome"] == "fell":
-                    samples[round(row["duration_seconds"] / env.dt) - 1, index] = np.nan
             diagnostics = trace_diagnostics(samples, kick_step, window, env.dt)
             for index, row in enumerate(rows):
                 row["reached_push_time"] = round(row["duration_seconds"] / env.dt) > kick_step
@@ -149,8 +147,7 @@ def evaluate_checkpoint(checkpoint, *, split, backend, start, episode_seconds, c
             results.append({"requested_push_seconds": timing, "push_seconds": kick_step * env.dt,
                             "max_pre_push_trace_difference": max_difference, "cells": grouped})
             print(f"{checkpoint.name} {start} at {timing:g}s done", flush=True)
-        with Path(checkpoint).open("rb") as stream:
-            digest = file_digest(stream, "sha256").hexdigest()
+        digest = file_sha256(checkpoint)
         poses, velocities = (state[:seeds_per_cell].tolist() for state in initial)
         return {"policy": policy_name, "checkpoint_sha256": digest, "checkpoint_iteration": iteration,
                 "start": start, "start_stage": MILD_STAGE if varied else None, "backend": gs.backend.name,

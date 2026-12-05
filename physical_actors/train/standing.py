@@ -12,6 +12,7 @@ import random
 import subprocess
 import sys
 
+from physical_actors.checkpoints import encode_contract, file_sha256, load_checkpoint, load_state, save_state
 from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
 from physical_actors.tasks.locomotion import STANDING_COMMAND_OBSERVATION, VELOCITY_COMMAND_OBSERVATION
 from physical_actors.tasks.step_stop import COMMAND_INITIAL_STD
@@ -58,7 +59,7 @@ def _resume_contract_hashes(contract, *, add_settling_reward):
             for field in LEGACY_SETTLING_RAMP:
                 del task[field]
             contracts.append({**contract, "task": task})
-    return {sha256((json.dumps(item, indent=2, sort_keys=True) + "\n").encode()).hexdigest() for item in contracts}
+    return {sha256(encode_contract(item)).hexdigest() for item in contracts}
 
 
 def ppo_config(steps, *, learning_rate=1e-3, schedule="adaptive"):
@@ -195,7 +196,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
     varied = env_cfg.perturbed_starts
     pushed = env_cfg.push_schedule is not None
     commanded = env_cfg.forward_commands
-    resume_state = None if resume is None else torch.load(resume, weights_only=True, map_location="cpu")
+    resume_state = None if resume is None else load_state(resume)
     if resume_state is not None:
         if "rng" not in resume_state:
             raise ValueError("resume requires a PPO training checkpoint; use --warm-start for actor weights")
@@ -230,7 +231,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         env = StandingEnv(env_cfg, start_stage=initial_start_stage, pose_bank_seed=seed)
         device = torch.device(env.device)
         use_cuda = device.type == "cuda"
-        contract = json.dumps(env.contract, indent=2, sort_keys=True) + "\n"
+        contract = encode_contract(env.contract)
         target_contract = json.loads(contract)
         residual_warm_start = False
         if cue_residual:
@@ -241,11 +242,8 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                     config["actor"]["freeze_residual_normalization"] = saved_actor["freeze_residual_normalization"]
         if warm_start is not None:
             warm_start = Path(warm_start)
-            state = torch.load(warm_start, weights_only=True, map_location="cpu")
-            source = (warm_start.parent / "contract.json").read_bytes()
-            if sha256(source).hexdigest() != state["identity"]["contract_sha256"]:
-                raise ValueError("warm-start checkpoint and contract.json do not match")
-            source_contract = json.loads(source)
+            source = load_checkpoint(warm_start, mismatch="warm-start checkpoint and contract.json do not match")
+            state, source_contract = source.state, source.contract
             command_columns = _warm_start_command_columns(source_contract, target_contract)
             source_actor = dict(state["identity"]["ppo"]["actor"])
             residual_warm_start = source_actor["class_name"] == CUE_RESIDUAL_ACTOR
@@ -273,7 +271,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
             if residual_warm_start:
                 config["actor"]["freeze_residual_normalization"] = True
         identity = {
-            "contract_sha256": sha256(contract.encode()).hexdigest(),
+            "contract_sha256": sha256(contract).hexdigest(),
             "ppo": config, "backend": gs.backend.name, "torch_device_type": device.type,
             "versions": {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")},
         }
@@ -283,7 +281,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
             elif residual_warm_start:
                 base_sha = state["identity"]["cue_residual_source_sha256"]
             else:
-                base_sha = sha256(warm_start.read_bytes()).hexdigest()
+                base_sha = file_sha256(warm_start)
             identity["cue_residual_source_sha256"] = base_sha
         if varied:
             identity["start_curriculum_update_boundaries"] = boundaries
@@ -296,7 +294,6 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         class StandingRunner(OnPolicyRunner):
             def save(self, path, infos=None):
                 path = Path(path)
-                tmp = path.with_suffix(".tmp")
                 state = self.alg.save()
                 kind, keys, position, has_gauss, cached = np.random.get_state()
                 state.update(
@@ -311,8 +308,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
                     state["rng"]["nominal_start"] = env.nominal_start_rng.get_state()
                 if env.push_rng is not None:
                     state["rng"]["push"] = env.push_rng.get_state()
-                torch.save(state, tmp)
-                tmp.replace(path)
+                save_state(path, state)
                 self.logger.save_model(str(path), self.current_learning_iteration)
 
             def resume_from(self, state):
@@ -386,11 +382,11 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
         if warm_start_action_std_scale is not None:
             metadata["warm_start_action_std_scale"] = warm_start_action_std_scale
         if residual_warm_start:
-            metadata["warm_start_sha256"] = sha256(warm_start.read_bytes()).hexdigest()
+            metadata["warm_start_sha256"] = file_sha256(warm_start)
         if profile is not None:
             metadata["profile"] = profile
         output.mkdir(parents=True, exist_ok=False)
-        (output / "contract.json").write_bytes(contract.encode())
+        (output / "contract.json").write_bytes(contract)
         (output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         if validate_every is None and not varied and not pushed and not commanded:
             runner.learn(num_learning_iterations=iterations)

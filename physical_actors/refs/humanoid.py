@@ -6,12 +6,12 @@ from importlib.metadata import version
 from itertools import product
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 
 from physical_actors.actors.humanoid.assets import DEFAULT_RESOURCES, DEFAULT_SCALE, inspect_assets
-from physical_actors.actors.humanoid.rig import humanoid_v0, write_rig
+from physical_actors.actors.humanoid.genesis import genesis_session, humanoid_mjcf, joint_qpos_indices
+from physical_actors.actors.humanoid.rig import humanoid_v0
 
 
 FEET = ("foot_l", "foot_r")
@@ -139,7 +139,7 @@ def _measure_poses(robot, floor, bodies, joints, xyz, root_rotation, angles, fit
 
     names = {geom.idx: geom.link.name for geom in robot.geoms}
     names.update({geom.idx: "floor" for geom in floor.geoms})
-    joint_indices = [robot.get_joint(joint["name"]).q_start - robot.q_start for joint in joints]
+    joint_indices = joint_qpos_indices(robot, joints)
     if joint_indices != list(range(7, 7 + len(joints))):
         raise RuntimeError("Genesis qpos layout differs from the exported reference layout")
     positions = robot.get_qpos().repeat(len(angles), 1)
@@ -201,19 +201,14 @@ def _foot_report(corners, fps):
 
 def validate_walking(output, *, backend="cpu", glb=None, animations=None):
     """Write a JSON report and fitted/screened poses for the exact exported rig."""
-    import genesis as gs
-
     glb = Path(glb or DEFAULT_RESOURCES / "dummy_rigged.glb")
     animations = Path(animations or DEFAULT_RESOURCES / "dummy_animations.npz")
     bodies = humanoid_v0()
-    with TemporaryDirectory(prefix="physical-actor-reference-") as directory:
-        metadata = write_rig(directory)
-        mjcf = Path(directory) / "humanoid.xml"
+    with humanoid_mjcf() as (mjcf, metadata):
         rig_hash = sha256(mjcf.read_bytes()).hexdigest()
         joints = metadata["joints"]
         xyz, root, q, world, local_errors, world_errors, clip = fit_walking(glb, animations, joints, bodies)
-        gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], logging_level="warning")
-        try:
+        with genesis_session(backend) as gs:
             scene = gs.Scene(rigid_options=gs.options.RigidOptions(enable_self_collision=True), show_viewer=False)
             floor = scene.add_entity(gs.morphs.Plane())
             robot = scene.add_entity(gs.morphs.MJCF(file=str(mjcf)))
@@ -221,8 +216,6 @@ def validate_walking(output, *, backend="cpu", glb=None, animations=None):
             qpos, resets, corners, raw_pairs, reset_pairs = _measure_poses(
                 robot, floor, bodies, joints, xyz, root, q, world)
             resolved_backend = gs.backend.name
-        finally:
-            gs.destroy()
     fps = clip["fps"]
     limits = np.array([joint["limits"] for joint in joints])
     if np.any(q < limits[:, 0] - 1e-7) or np.any(q > limits[:, 1] + 1e-7):

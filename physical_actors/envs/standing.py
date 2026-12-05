@@ -1,11 +1,8 @@
 """Batched Genesis humanoid with the RSL-RL 6 VecEnv interface."""
 
 from dataclasses import asdict
-from hashlib import sha256
 from math import ceil, isfinite, pi, radians
-from pathlib import Path
 from random import Random
-from tempfile import TemporaryDirectory
 
 import genesis as gs
 from genesis.utils.geom import inv_quat, transform_by_quat, transform_quat_by_quat
@@ -13,7 +10,10 @@ from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 import torch
 
-from physical_actors.actors.humanoid.rig import humanoid_v0, write_rig
+from physical_actors.actors.humanoid.genesis import (
+    HumanoidLinks, build_grounded_humanoid, joint_qpos_indices, motor_dofs, set_motor_parameters,
+)
+from physical_actors.actors.humanoid.rig import humanoid_v0
 from physical_actors.envs.disturbance import apply_link_forces
 from physical_actors.tasks import locomotion, step_stop
 from physical_actors.tasks.standing import (
@@ -21,6 +21,11 @@ from physical_actors.tasks.standing import (
     LEGACY_SETTLING_RAMP,
     START_SPEED_LIMIT, START_STAGES, StandingConfig, standing_terms,
 )
+
+
+def _pack_observations(terms, values):
+    return torch.cat([values[name] if scale == 1 else values[name] * scale
+                      for name, _, _, _, scale in terms], dim=1)
 
 
 class StandingEnv(VecEnv):
@@ -72,34 +77,24 @@ class StandingEnv(VecEnv):
             self.pushes_applied = 0
         self.illegal_contact_steps = ceil(cfg.illegal_contact_seconds / self.dt)
         sim = gs.options.SimOptions(dt=cfg.physics_dt)
-        self.scene = gs.Scene(
-            sim_options=sim, show_viewer=viewer_options is not None, viewer_options=viewer_options,
-            vis_options=gs.options.VisOptions(debug=True) if viewer_options is not None else None,
-            rigid_options=gs.options.RigidOptions(
+        self.scene, self.ground, self.robot, metadata, rig_hash = build_grounded_humanoid(
+            cfg.num_envs, sim, gs.options.RigidOptions(
                 enable_self_collision=True, batch_dofs_info=cfg.domain_randomization or batch_dofs_info,
                 batch_links_info=cfg.domain_randomization,
-            ),
+            ), viewer_options=viewer_options,
         )
-        self.ground = self.scene.add_entity(gs.morphs.Plane())
-        with TemporaryDirectory(prefix="physical-actor-stand-") as directory:
-            metadata = write_rig(directory)
-            mjcf = Path(directory) / "humanoid.xml"
-            rig_hash = sha256(mjcf.read_bytes()).hexdigest()
-            self.robot = self.scene.add_entity(gs.morphs.MJCF(file=str(mjcf)))
-            self.scene.build(n_envs=cfg.num_envs)
 
         joints = metadata["joints"]
         semantics = metadata["semantics"]
         self.num_actions = len(joints)
-        self.dofs = [self.robot.get_joint(joint["name"]).dof_start - self.robot.dof_start for joint in joints]
-        self.root = self.robot.get_link(semantics["root"]).idx_local
-        self.torso = self.robot.get_link(semantics["torso"]).idx_local
-        self.head = self.robot.get_link(semantics["head"]).idx_local
-        self.feet = [self.robot.get_link(name).idx_local for name in semantics["feet"]]
-        link_names = [link.name for link in self.robot.links]
-        self.nonfeet = [link.idx_local for link in self.robot.links if link.idx_local not in self.feet]
-        self.link_start = self.robot.links[0].idx
-        self.n_links = len(link_names)
+        self.dofs = motor_dofs(self.robot, joints)
+        self.links = HumanoidLinks(self.robot, semantics)
+        self.root = self.links.root.idx_local
+        self.torso = self.links.torso
+        self.head = self.links.head
+        self.feet = self.links.feet
+        self.nonfeet = self.links.nonfeet
+        self.n_links = len(self.links.names)
         self.mass_kg = metadata["mass_kg"]
         self.weight_n = self.mass_kg * abs(sim.gravity[2])
 
@@ -165,14 +160,12 @@ class StandingEnv(VecEnv):
             self.ground.set_friction(1.0)
             self.robot.set_friction(1.0)
         else:
-            self.robot.set_dofs_kp(self.kp, self.dofs)
-            self.robot.set_dofs_kv(self.kd, self.dofs)
-            self.robot.set_dofs_force_range(-self.caps, self.caps, self.dofs)
+            set_motor_parameters(self.robot, self.dofs, self.kp, self.kd, self.caps)
             self.realized_caps = self.caps
         self.reset_qpos = self.robot.get_qpos()[0].clone()
-        self.joint_qpos = [self.robot.get_joint(joint["name"]).q_start - self.robot.q_start for joint in joints]
+        self.joint_qpos = joint_qpos_indices(self.robot, joints)
         self.reset_qpos[self.joint_qpos] = self.neutral
-        root_joint = self.robot.get_link(semantics["root"]).joints[0]
+        root_joint = self.links.root.joints[0]
         root_dof = root_joint.dof_start - self.robot.dof_start
         self.root_dofs = list(range(root_dof, root_dof + 6))
         self.nominal_height = self.reset_qpos[2].item()
@@ -205,17 +198,20 @@ class StandingEnv(VecEnv):
             self.noise_batch_size = trial_count
             if cfg.observation_noise:
                 self.noise_rng = torch.Generator(device=self.device)
+        command_term = (locomotion.VELOCITY_COMMAND_OBSERVATION if cfg.forward_commands
+                        else locomotion.STANDING_COMMAND_OBSERVATION)
+        self.command_observation = command_term[0]
         self.contract = {
             "contract_version": 1, "actor": "humanoid_v0", "mjcf_sha256": rig_hash,
             "frame": metadata["frame"], "physics_dt": cfg.physics_dt,
             "decimation": cfg.decimation, "solver_substeps": sim.substeps,
-            "joints": joints, "links": link_names, "semantics": semantics,
+            "joints": joints, "links": self.links.names, "semantics": semantics,
             "action": action,
             "obs_actor": [
                 ["root_angular_velocity", 3, "root", "rad/s", 0.25],
                 ["gravity_direction", 3, "root", "unit vector", 1.0],
                 ["root_linear_velocity", 3, "root", "m/s", 2.0],
-                locomotion.STANDING_COMMAND_OBSERVATION.copy(),
+                command_term.copy(),
                 ["joint_position_offset", self.num_actions, "joint", "rad", 1.0],
                 ["joint_velocity", self.num_actions, "joint", "rad/s", 0.05],
                 ["previous_clipped_action", self.num_actions, "joint", "unitless", 1.0],
@@ -232,7 +228,6 @@ class StandingEnv(VecEnv):
         }
         if cfg.forward_commands:
             self.contract["locomotion"] = command_contract
-            self.contract["obs_actor"][3] = locomotion.VELOCITY_COMMAND_OBSERVATION.copy()
         if initial_yaw is not None:
             initial_yaw = torch.as_tensor(initial_yaw, dtype=self.reset_qpos.dtype, device=self.device)
             if initial_yaw.shape != (self.num_envs,) or not torch.isfinite(initial_yaw).all():
@@ -261,11 +256,18 @@ class StandingEnv(VecEnv):
                 "uniform_half_width_before_scaling": OBSERVATION_NOISE,
                 "contact_flip_probability": FOOT_CONTACT_FLIP_PROBABILITY,
             }
+            actor_terms = self.contract["obs_actor"]
             self.noise_scale = self.neutral.new_tensor([
                 OBSERVATION_NOISE.get(name, 0) * scale
-                for name, dim, _, _, scale in self.contract["obs_actor"]
+                for name, dim, _, _, scale in actor_terms
                 for _ in range(dim)
             ])
+            offset = 0
+            for name, dim, *_ in actor_terms:
+                if name == "foot_contact":
+                    self.contact_observation = slice(offset, offset + dim)
+                    break
+                offset += dim
         if cfg.domain_randomization:
             self.contract["domain_randomization"] = DOMAIN_RANGES
             self.contract["obs_critic_extra"] += [
@@ -274,16 +276,20 @@ class StandingEnv(VecEnv):
             ]
         if cfg.perturbed_starts or cfg.observation_noise or cfg.domain_randomization:
             self.contract["contract_version"] = 2
-        self.reset_all(yaw=initial_yaw, trial_seeds=trial_seeds, observation_noise_trial=observation_noise_trial)
+        self._reset_all(self._reset_standing, yaw=initial_yaw, trial_seeds=trial_seeds,
+                        observation_noise_trial=observation_noise_trial)
 
     def reset_all(self, *, yaw=None, trial_seeds=None, observation_noise_trial=None):
+        self._reset_all(self._reset, yaw=yaw, trial_seeds=trial_seeds, observation_noise_trial=observation_noise_trial)
+
+    def _reset_all(self, reset, *, yaw, trial_seeds, observation_noise_trial):
         if self.noise_rng is not None and trial_seeds is not None:
             first_seed, row = (trial_seeds[0], 0) if observation_noise_trial is None else observation_noise_trial
             if not 0 <= row <= self.noise_batch_size - self.num_envs:
                 raise ValueError("observation noise rows must fit in the evaluation split")
             self.noise_rng.manual_seed(first_seed + 1)
             self.noise_rows = slice(row, row + self.num_envs)
-        self._reset(torch.arange(self.num_envs, device=self.device), yaw=yaw, trial_seeds=trial_seeds)
+        reset(torch.arange(self.num_envs, device=self.device), yaw=yaw, trial_seeds=trial_seeds)
         self.observations = self._with_observation_noise(self._observations(
             torch.zeros((self.num_envs, self.n_links, 3), device=self.device),
             torch.zeros((self.num_envs, self.n_links), dtype=torch.bool, device=self.device),
@@ -373,13 +379,11 @@ class StandingEnv(VecEnv):
         self.ground.set_friction_ratio(friction[:, None], envs_idx=ids)
         self.robot.set_friction_ratio(friction[:, None].expand(-1, self.n_links), envs_idx=ids)
         self.robot.set_mass(mass * self.mass_kg, envs_idx=ids)
-        self.robot.set_dofs_kp(kp[:, None] * self.kp, self.dofs, envs_idx=ids)
-        self.robot.set_dofs_kv(kd[:, None] * self.kd, self.dofs, envs_idx=ids)
         caps = torque[:, None] * self.caps
-        self.robot.set_dofs_force_range(-caps, caps, self.dofs, envs_idx=ids)
+        set_motor_parameters(self.robot, self.dofs, kp[:, None] * self.kp, kd[:, None] * self.kd, caps, envs_idx=ids)
         self.realized_caps[ids] = caps
 
-    def _reset(self, ids, *, yaw=None, trial_seeds=None):
+    def _reset_standing(self, ids, *, yaw=None, trial_seeds=None):
         if not ids.numel():
             return
         half_yaw = (torch.rand(ids.numel(), device=self.device) - 0.5) * pi if yaw is None else yaw / 2
@@ -441,6 +445,8 @@ class StandingEnv(VecEnv):
         if self.push_rng is not None:
             self._schedule_pushes(ids, half_yaw)
 
+    _reset = _reset_standing
+
     def _schedule_commands(self, ids, trial_seeds):
         contract = self.contract["locomotion"]
         begin, duration = contract["start_steps"], contract["move_duration_steps"]
@@ -488,18 +494,7 @@ class StandingEnv(VecEnv):
         self.next_push_step.masked_fill_(due, -1)
 
     def _ground_forces(self):
-        contacts = self.robot.get_contacts(with_entity=self.ground, is_padded=True)
-        a = contacts["link_a"] - self.link_start
-        b = contacts["link_b"] - self.link_start
-        actor_is_a = (a >= 0) & (a < self.n_links)
-        links = torch.where(actor_is_a, a, b)
-        valid = contacts["valid_mask"]
-        force = torch.where(actor_is_a[..., None], contacts["force_a"], contacts["force_b"])
-        force = torch.where(valid[..., None], force, 0)
-        links = torch.where(valid, links, 0).long()
-        return force.new_zeros((self.num_envs, self.n_links, 3)).scatter_add_(
-            1, links[..., None].expand_as(force), force
-        )
+        return self.links.ground_forces(self.ground)
 
     def _observations(self, forces, contact):
         root_quat = self.robot.get_links_quat([self.root])[:, 0]
@@ -507,20 +502,26 @@ class StandingEnv(VecEnv):
         velocity = self.robot.get_links_vel([self.root])[:, 0]
         angular = self.robot.get_links_ang([self.root])[:, 0]
         height = self.robot.get_links_pos([self.root])[:, 0, 2:3]
-        actor = torch.cat((
-            transform_by_quat(angular, inverse) * 0.25,
-            transform_by_quat(self.gravity_dir.expand_as(velocity), inverse),
-            transform_by_quat(velocity, inverse) * 2,
-            self.commands if self.cfg.forward_commands else torch.zeros_like(velocity),
-            self.robot.get_dofs_position(self.dofs) - self.neutral,
-            self.robot.get_dofs_velocity(self.dofs) * 0.05,
-            self.previous_action, contact[:, self.feet].float(),
-        ), dim=1)
-        critic_extra = torch.cat((
-            height, velocity, forces[:, self.feet].flatten(1) / self.weight_n, contact.float(),
-        ), dim=1)
+        actor = _pack_observations(self.contract["obs_actor"], {
+            "root_angular_velocity": transform_by_quat(angular, inverse),
+            "gravity_direction": transform_by_quat(self.gravity_dir.expand_as(velocity), inverse),
+            "root_linear_velocity": transform_by_quat(velocity, inverse),
+            self.command_observation: self.commands if self.cfg.forward_commands else torch.zeros_like(velocity),
+            "joint_position_offset": self.robot.get_dofs_position(self.dofs) - self.neutral,
+            "joint_velocity": self.robot.get_dofs_velocity(self.dofs),
+            "previous_clipped_action": self.previous_action,
+            "foot_contact": contact[:, self.feet].float(),
+        })
+        critic_values = {
+            "root_height": height,
+            "root_linear_velocity": velocity,
+            # Keep the original division by body weight when packing critic inputs.
+            "mean_foot_ground_force": forces[:, self.feet].flatten(1) / self.weight_n,
+            "link_ground_contact": contact.float(),
+        }
         if self.cfg.domain_randomization:
-            critic_extra = torch.cat((critic_extra, self.domain), dim=1)
+            critic_values.update(zip(DOMAIN_RANGES, self.domain.split(1, dim=1), strict=True))
+        critic_extra = torch.cat([critic_values[term[0]] for term in self.contract["obs_critic_extra"]], dim=1)
         return TensorDict({"actor": actor, "critic_extra": critic_extra}, batch_size=[self.num_envs])
 
     def _with_observation_noise(self, obs):
@@ -529,7 +530,7 @@ class StandingEnv(VecEnv):
             # Draw a full split during evaluation so shorter prefixes see the same noise.
             noise = torch.rand((self.noise_batch_size, actor.shape[1]), device=self.device, generator=self.noise_rng)
             actor += (noise[self.noise_rows] * 2 - 1) * self.noise_scale
-            flags = actor[:, -len(self.feet):]
+            flags = actor[:, self.contact_observation]
             flips = torch.rand((self.noise_batch_size, len(self.feet)), device=self.device, generator=self.noise_rng)
             flips = flips[self.noise_rows] < FOOT_CONTACT_FLIP_PROBABILITY
             flags.copy_(torch.where(flips, 1 - flags, flags))
@@ -552,7 +553,7 @@ class StandingEnv(VecEnv):
         local_up = transform_by_quat(world_up, inv_quat(quat))
         return center, center[..., 2] - (local_up.abs() * self.foot_half_extents).sum(dim=-1)
 
-    def step(self, actions, *, collect_metrics=False, collect_trace=False, collect_step=False,
+    def step(self, actions, *, collect_metrics=False, collect_trace=False, collect_step=False, collect_foot_positions=False,
              auto_reset=True, update_visualizer=True):
         cfg = self.cfg
         if actions.shape != self.previous_action.shape:
@@ -678,6 +679,8 @@ class StandingEnv(VecEnv):
                     "/end/invalid_action": invalid_action.float().mean()})
         ids = done.nonzero(as_tuple=True)[0]
         extras = {"time_outs": time_out, "log": log}
+        if collect_foot_positions:
+            extras["foot_xy"] = self.robot.get_links_pos(self.feet)[..., :2].clone()
         if collect_step:
             extras["step_sample"] = {"center": center, "lowest": lowest, "contact": feet, "load": load,
                                      "quiet": step_quiet}

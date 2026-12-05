@@ -1,5 +1,7 @@
+from contextlib import nullcontext
 from hashlib import sha256
 import json
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -58,3 +60,42 @@ def test_fallen_loader_checks_split_integrity_and_rig(tmp_path):
     np.savez(path, qpos=qpos[:1], posture=np.zeros(1, dtype=int))
     with pytest.raises(ValueError, match="manifest"):
         load_bank(tmp_path, "val", contract)
+
+
+def test_fallen_bank_failure_leaves_destination_available_for_retry(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from physical_actors.refs import fallen
+
+    reference = tmp_path / "walking.npz"
+    reference.touch()
+    output = tmp_path / "settled"
+    env = SimpleNamespace(
+        contract={"mjcf_sha256": "rig", "joints": []}, dofs=[], kp=torch.empty(0), kd=torch.empty(0),
+        robot=SimpleNamespace(set_dofs_kp=lambda *_: None, set_dofs_kv=lambda *_: None),
+        cfg=SimpleNamespace(physics_dt=1 / 120),
+    )
+    monkeypatch.setitem(sys.modules, "physical_actors.envs.standing", SimpleNamespace(StandingEnv=lambda *_, **__: env))
+    monkeypatch.setitem(sys.modules, "physical_actors.envs.fall", SimpleNamespace(screened_poses=lambda *_: ([], None)))
+    monkeypatch.setattr(fallen, "genesis_session", lambda _: nullcontext(SimpleNamespace(backend=SimpleNamespace(name="cpu"))))
+    monkeypatch.setattr(fallen, "FallenScreen", lambda env: env)
+    monkeypatch.setattr(fallen, "version", lambda _: "test")
+    fail = True
+
+    def generate_split(_screen, _frames, _bank, split, _quota, _rng, _seen, staged):
+        assert not output.exists()
+        if fail and split == "val":
+            raise RuntimeError("interrupted split")
+        (staged / f"{split}.npz").touch()
+        return {"counts": dict.fromkeys(POSTURES, 1)}
+
+    monkeypatch.setattr(fallen, "_generate_split", generate_split)
+    quotas = dict.fromkeys(fallen.QUOTAS, 1)
+    with pytest.raises(RuntimeError, match="interrupted split"):
+        fallen.generate(reference, output, batch=2, quotas=quotas)
+    assert set(tmp_path.iterdir()) == {reference}
+
+    fail = False
+    fallen.generate(reference, output, batch=2, quotas=quotas)
+    assert {path.name for path in output.iterdir()} == {"train.npz", "val.npz", "test.npz", "manifest.json"}
+    with pytest.raises(FileExistsError):
+        fallen.generate(reference, output, batch=2, quotas=quotas)

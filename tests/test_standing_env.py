@@ -177,20 +177,39 @@ def test_fall_training_handoff_preserves_state_and_resets_independently(
 
 def test_fall_replay_keeps_finite_trials_after_nonfinite_handoff(genesis_cpu, monkeypatch, tmp_path):
     from contextlib import contextmanager
+    from hashlib import sha256
 
+    import numpy as np
     import torch
 
-    from physical_actors.envs import fall
+    from physical_actors.checkpoints import encode_contract
     from physical_actors.envs.standing import StandingEnv
     from physical_actors.eval import fall as replay
 
     env = StandingEnv(StandingConfig(num_envs=6))
     checkpoint = tmp_path / "model.pt"
-    checkpoint.touch()
-    (tmp_path / "contract.json").write_text("{}")
+    encoded = encode_contract(env.contract)
+    (tmp_path / "contract.json").write_bytes(encoded)
+    torch.save({"identity": {"contract_sha256": sha256(encoded).hexdigest()}}, checkpoint)
     reference = tmp_path / "walking.npz"
-    reference.touch()
-    monkeypatch.setattr(fall, "screened_poses", lambda *_: ([0, 1], env.reset_qpos.repeat(2, 1)))
+    poses = env.reset_qpos.repeat(2, 1).cpu().numpy()
+
+    def save_bank(path, reset_qpos):
+        np.savez(path, rig_sha256=env.contract["mjcf_sha256"],
+                 joint_names=[joint["name"] for joint in env.contract["joints"]],
+                 reset_qpos=reset_qpos, reset_eligible=[True, True])
+
+    save_bank(reference, poses)
+
+    def calibrate(*, backend, dt):
+        replacement = reference.with_name("replacement.npz")
+        moved = poses.copy()
+        moved[:, 0] += 1
+        save_bank(replacement, moved)
+        replacement.replace(reference)
+        return dict(backend=backend, genesis_world="test", physics_dt_s=dt, substeps=1, passed=True)
+
+    monkeypatch.setattr(replay, "calibrate", calibrate)
     monkeypatch.setattr(replay, "DIRECTIONS", {"forward": (0, 1, 0)})
     tick = 0
     step = env.scene.step
@@ -233,8 +252,9 @@ def test_fall_replay_keeps_finite_trials_after_nonfinite_handoff(genesis_cpu, mo
     monkeypatch.setattr(replay, "standing_session", session)
     report = replay.evaluate(
         checkpoint, reference, backend="cpu", frames=[0, 1], strengths=[0.8], passive_intervals=[2], seconds=1,
-        calibration=dict(backend="cpu", genesis_world="test", physics_dt_s=env.cfg.physics_dt, substeps=1, passed=True),
     )
+    assert report["reference"] == str(reference)
+    assert [case["reset_qpos"] for case in report["cases"]] == poses.tolist()
     first, second = report["cases"]
     assert first["handoff_qpos"] is first["handoff_dof_velocity"] is None
     assert second["handoff_qpos"] is not None
@@ -595,9 +615,10 @@ def test_standing_timeout_and_failure_reset_only_finished_environments(genesis_c
     # Both envs reach the limit, but the tipped torso makes env 1 a failure.
     qpos = env.robot.get_qpos()[1:2].clone()
     qpos[:, 3:7] = torch.tensor([[0., 0., 1., 0.]])
+    qpos[:, 0] = 4
     env.robot.set_qpos(qpos, envs_idx=[1], zero_velocity=True)
     env.episode_length_buf[:2] = env.max_episode_length - 1
-    new_obs, rewards, done, extras = env.step(actions, collect_metrics=True)
+    new_obs, rewards, done, extras = env.step(actions, collect_metrics=True, collect_foot_positions=True)
     assert done.tolist() == [True, True, False]
     assert extras["time_outs"].tolist() == [True, False, False]
     assert env.episode_length_buf.tolist() == [0, 0, 2]
@@ -609,6 +630,8 @@ def test_standing_timeout_and_failure_reset_only_finished_environments(genesis_c
     assert torch.count_nonzero(new_obs["actor"][:2, -2:]) == 0
     assert extras["standing_metrics"]["tilt_deg"][1].item() > 90
     assert new_obs["actor"][1, 5].item() == pytest.approx(-1)
+    assert (extras["foot_xy"][1, :, 0] > 3).all()
+    assert (env.robot.get_links_pos(env.feet)[1, :, 0].abs() < 1).all()
     assert torch.equal(first_obs["actor"], first_snapshot["actor"])
     assert torch.equal(first_obs["critic_extra"], first_snapshot["critic_extra"])
     # The surviving environment has had time to land under gravity.

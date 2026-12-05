@@ -3580,6 +3580,10 @@ floor contacts. Per-link results integrate the magnitude of the sampled
 floor force. A whole-phase integral includes sustained support, and a
 first-contact integral covers only a complete 50 ms window within its phase.
 
+Fall replay loads the Walking reset bank once per evaluation and keeps it in
+memory through calibration and replay. It checks rig identity, joint order and
+pose limits, and records the supplied reference path and the actual reset poses.
+
 The report records initial and handoff states, first contacts by link and
 phase, peak floor loads, root downward speed immediately before the first
 non-foot contact, and whether root speed stayed below 0.1 m/s through the
