@@ -175,6 +175,29 @@ def test_fall_training_handoff_preserves_state_and_resets_independently(
     assert env.robot.get_dofs_control_force(env.dofs).count_nonzero() == 0
 
 
+def test_get_up_actor_observes_ground_contacts_in_checkpoint_order(genesis_cpu, monkeypatch):
+    import torch
+
+    from physical_actors.envs import get_up
+
+    monkeypatch.setattr(get_up, "load_bank", lambda *args, **kwargs: ([], [], []))
+    env = get_up.GetUpEnv(StandingConfig(num_envs=2), None, split="val", seed=1)
+    env.reset_trials([0, 1], upright=True)
+    names = env.contract["links"]
+    expected = env.neutral.new_zeros((env.num_envs, len(names)))
+    expected[0, names.index("lower_arm_l")] = 1
+    expected[1, names.index("chest")] = 1
+    forces = expected.new_zeros((*expected.shape, 3))
+    forces[..., 2] = expected * (env.cfg.contact_threshold_n + 1)
+    monkeypatch.setattr(env, "_ground_forces", lambda: forces)
+
+    obs, _, _, _ = env.step(torch.zeros_like(env.previous_action), auto_reset=False)
+    assert env.contract["get_up"]["version"] == 2
+    assert env.contract["obs_actor"][-1] == ["link_ground_contact", len(names), "ground", "flag", 1.0]
+    assert all(term[0] != "link_ground_contact" for term in env.contract["obs_critic_extra"])
+    torch.testing.assert_close(obs["actor"][:, -len(names):], expected)
+
+
 def test_fall_replay_keeps_finite_trials_after_nonfinite_handoff(genesis_cpu, monkeypatch, tmp_path):
     from contextlib import contextmanager
     from hashlib import sha256

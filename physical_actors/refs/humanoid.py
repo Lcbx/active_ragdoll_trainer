@@ -95,8 +95,6 @@ def _desired_rotations(skin, rotations, bodies):
 
 def fit_walking(glb, animations, joints, bodies):
     """Return bounded hinge poses and the baked root motion in actor coordinates."""
-    from scipy.optimize import least_squares
-
     inspection = inspect_assets(glb, animations)
     skin = inspection["joints"]
     if not np.allclose([joint["scale"] for joint in skin], 1, atol=1e-5, rtol=0):
@@ -109,8 +107,17 @@ def fit_walking(glb, animations, joints, bodies):
     bind_hips = next(joint["translation"] for joint in skin if joint["parent"] < 0)
     root_xyz = np.asarray(bodies[0].position) + DEFAULT_SCALE * (hips - bind_hips) @ ASSET_TO_ACTOR.T
     root_rotation = desired[bodies[0].name]
+    angles, fitted_world, local_errors, world_errors = fit_hinges(desired, joints, bodies)
+    return root_xyz, root_rotation, angles, fitted_world, local_errors, world_errors, inspection["clips"]["Walking"]
+
+
+def fit_hinges(desired, joints, bodies):
+    """Fit world-space body orientations to the physical hinge chains."""
+    from scipy.optimize import least_squares
+
+    root_rotation = desired[bodies[0].name]
     fitted_world = {bodies[0].name: root_rotation}
-    angles = np.empty((len(hips), len(joints)))
+    angles = np.empty((len(root_rotation), len(joints)))
     local_errors, world_errors = {}, {}
     for body in bodies[1:]:
         indices = [index for index, joint in enumerate(joints) if joint["body"] == body.name]
@@ -130,7 +137,7 @@ def fit_walking(glb, animations, joints, bodies):
         fitted_world[body.name] = fitted_world[body.parent] * local
         local_errors[body.name] = np.rad2deg((local.inv() * target).magnitude())
         world_errors[body.name] = np.rad2deg((fitted_world[body.name].inv() * desired[body.name]).magnitude())
-    return root_xyz, root_rotation, angles, fitted_world, local_errors, world_errors, inspection["clips"]["Walking"]
+    return angles, fitted_world, local_errors, world_errors
 
 
 def _measure_poses(robot, floor, bodies, joints, xyz, root_rotation, angles, fitted_world):

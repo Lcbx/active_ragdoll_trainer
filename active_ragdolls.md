@@ -1,6 +1,6 @@
 # Physical actor training: refined design plan
 
-*Nominal standing and a learned single step on cue are demonstrated. Recovery from clean off-balance starts and kicks remains sensitive to the starting state, kick direction and training setup. Reduced leg gains meet the P4a pilot gate on screened Walking starts. The P4b settled-state buffer is ready for the get-up pilot. The humanoid rig remains provisional.*
+*Nominal standing and a learned single step on cue are demonstrated. Recovery from clean off-balance starts and kicks remains sensitive to the starting state, kick direction and training setup. Reduced leg gains meet the P4a pilot gate on screened Walking starts. The P4b get-up task and standing-hold evaluator are implemented. The humanoid rig remains provisional.*
 
 ## 1. Goal and scope
 
@@ -548,7 +548,10 @@ usable from this project's checkout alone.
 - [x] Diagnose the weaker rightward misses in paired replay. All four shared neutral-PD and residual misses on confirmation exceeded a head or chest peak limit. The chest was descending at a median of 4.34 and 4.17 m/s at its first hard contact, compared with 1.58 m/s under passive ragdoll on the same starts. Validation showed the same pattern on its four shared misses. [P4a rightward landing diagnosis](physical_actors/actors/humanoid/README.md#p4a-rightward-landing-diagnosis)
 - [x] Screen reduced leg motor gains against full neutral PD, then confirm on fresh kicks. Fixed half gains and a controller that selects half gains on measured lateral motion protected 20/20 rightward falls on confirmation versus 11/20 for full neutral PD. Both passed all eight cells and preserved the forward protection counts. Fixed three-quarter gains passed all eight cells on validation and confirmation. This meets the P4a pilot gate for the screened Walking starts. [P4a leg motor gain screen](physical_actors/actors/humanoid/README.md#p4a-leg-motor-gain-screen)
 - [x] Build the P4b settled-state buffer from paired P4a falls and relaxed-motor drops. The CUDA bank contains 10,200 reset-checked starts across disjoint training, validation and test sources, with balanced prone, supine and lateral counts within each split. [P4b settled-state reset bank](physical_actors/actors/humanoid/README.md#p4b-settled-state-reset-bank)
-- [ ] Implement the P4b get-up task and standing-hold evaluator, check the reward against passive and neutral-control baselines, then train and report recovery on held-out prone, supine and lateral starts.
+- [x] Implement the P4b get-up task and standing-hold evaluator. On 72 paired validation starts, passive and neutral PD achieved no standing holds. On replicated nominal upright starts, neutral PD passed all 72 holds and earned more reward. [P4b get-up pilot](physical_actors/actors/humanoid/README.md#p4b-get-up-pilot)
+- [x] Run a seed-43 PPO pilot for 368,640 control transitions. All saved checkpoints produced zero validation holds. The checkpoint selected by validation return achieved zero holds across all 900 held-out starts, tied with passive and neutral PD. [P4b get-up pilot](physical_actors/actors/humanoid/README.md#p4b-get-up-pilot)
+- [x] Pilot a reset curriculum from `Standing Up.fbx`. The collision and fit screen accepted 100/183 retargeted poses, with a gap between the seated and near-standing starts. After 983,040 CUDA training transitions, the final checkpoint held standing on 0/100 clip starts and 0/72 settled validation starts. [P4b animation reset curriculum](physical_actors/actors/humanoid/README.md#p4b-animation-reset-curriculum)
+- [ ] Reach the P4b standing-hold target on held-out prone, supine and lateral starts.
 - [ ] Extract reusable actor and task interfaces and validate them on a second morphology (P5), without assuming an upright biped.
 
 ## 12. Risks and open questions

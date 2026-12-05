@@ -46,15 +46,17 @@ def test_drop_sampling_aims_at_the_posture_with_an_unfilled_quota():
 def test_fallen_loader_checks_split_integrity_and_rig(tmp_path):
     qpos = np.tile([0, 0, 0.2, 1, 0, 0, 0, 0], (3, 1))
     path = tmp_path / "val.npz"
-    np.savez(path, qpos=qpos, posture=np.arange(3))
+    np.savez(path, qpos=qpos, posture=np.arange(3), walking_frame=[4, -1, -1])
     metadata = {"schema": 1, "rig_sha256": "active", "joint_names": ["hinge"], "postures": POSTURES,
                 "splits": {"val": {"sha256": sha256(path.read_bytes()).hexdigest(),
-                                   "counts": dict.fromkeys(POSTURES, 1)}}}
+                                   "counts": dict.fromkeys(POSTURES, 1), "walking_falls": 1, "relaxed_drops": 2}}}
     (tmp_path / "manifest.json").write_text(json.dumps(metadata), encoding="utf-8")
     contract = {"mjcf_sha256": "active", "joints": [{"name": "hinge", "limits": [-1, 1]}]}
     poses, codes = load_bank(tmp_path, "val", contract)
     np.testing.assert_array_equal(poses, qpos)
     np.testing.assert_array_equal(codes, [0, 1, 2])
+    _, _, frames = load_bank(tmp_path, "val", contract, include_sources=True)
+    np.testing.assert_array_equal(frames, [4, -1, -1])
     with pytest.raises(ValueError, match="active rig"):
         load_bank(tmp_path, "val", {**contract, "mjcf_sha256": "other"})
     np.savez(path, qpos=qpos[:1], posture=np.zeros(1, dtype=int))

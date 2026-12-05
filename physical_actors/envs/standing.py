@@ -33,12 +33,10 @@ class StandingEnv(VecEnv):
 
     def __init__(self, cfg: StandingConfig, *, initial_yaw=None, start_stage=0, pose_bank_seed=None,
                  trial_seeds=None, trial_count=None, viewer_options=None, observation_noise_trial=None,
-                 batch_dofs_info=False):
-        if min(cfg.num_envs, cfg.decimation) < 1 or any(
-            not isfinite(value) or value <= 0
-            for value in (cfg.physics_dt, cfg.episode_seconds, cfg.illegal_contact_seconds)
-        ):
+                 batch_dofs_info=False, actor_link_contacts=False):
+        if cfg.num_envs < 1 or not isfinite(cfg.illegal_contact_seconds) or cfg.illegal_contact_seconds <= 0:
             raise ValueError("positive batch size, timing and decimation are required")
+        self.dt, self.max_episode_length = cfg.episode_timing()
         if not 0 <= start_stage < len(START_STAGES):
             raise ValueError("invalid standing reset stage")
         if not isfinite(cfg.horizontal_speed_penalty) or cfg.horizontal_speed_penalty < 0:
@@ -55,8 +53,6 @@ class StandingEnv(VecEnv):
         self.cfg = cfg
         self.device = gs.device
         self.num_envs = cfg.num_envs
-        self.dt = cfg.physics_dt * cfg.decimation
-        self.max_episode_length = ceil(cfg.episode_seconds / self.dt)
         if cfg.step_and_stop and not cfg.forward_commands:
             raise ValueError("step-and-stop requires forward commands")
         if cfg.two_step and not cfg.step_and_stop:
@@ -221,11 +217,12 @@ class StandingEnv(VecEnv):
                 ["root_height", 1, "world", "m", 1.0],
                 ["root_linear_velocity", 3, "world", "m/s", 1.0],
                 ["mean_foot_ground_force", 3 * len(self.feet), "world", "N", 1 / self.weight_n],
-                ["link_ground_contact", self.n_links, "ground", "flag", 1.0],
             ],
             "obs_term_fields": ["name", "dim", "frame", "unit_before_scaling", "scale"],
             "noise": False, "task": task, "reward_weights": self.reward_weights,
         }
+        link_contact_group = "obs_actor" if actor_link_contacts else "obs_critic_extra"
+        self.contract[link_contact_group].append(["link_ground_contact", self.n_links, "ground", "flag", 1.0])
         if cfg.forward_commands:
             self.contract["locomotion"] = command_contract
         if initial_yaw is not None:
@@ -502,6 +499,7 @@ class StandingEnv(VecEnv):
         velocity = self.robot.get_links_vel([self.root])[:, 0]
         angular = self.robot.get_links_ang([self.root])[:, 0]
         height = self.robot.get_links_pos([self.root])[:, 0, 2:3]
+        link_contact = contact.float()
         actor = _pack_observations(self.contract["obs_actor"], {
             "root_angular_velocity": transform_by_quat(angular, inverse),
             "gravity_direction": transform_by_quat(self.gravity_dir.expand_as(velocity), inverse),
@@ -511,13 +509,14 @@ class StandingEnv(VecEnv):
             "joint_velocity": self.robot.get_dofs_velocity(self.dofs),
             "previous_clipped_action": self.previous_action,
             "foot_contact": contact[:, self.feet].float(),
+            "link_ground_contact": link_contact,
         })
         critic_values = {
             "root_height": height,
             "root_linear_velocity": velocity,
             # Keep the original division by body weight when packing critic inputs.
             "mean_foot_ground_force": forces[:, self.feet].flatten(1) / self.weight_n,
-            "link_ground_contact": contact.float(),
+            "link_ground_contact": link_contact,
         }
         if self.cfg.domain_randomization:
             critic_values.update(zip(DOMAIN_RANGES, self.domain.split(1, dim=1), strict=True))

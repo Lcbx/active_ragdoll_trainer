@@ -10,10 +10,10 @@ from .rig import write_rig
 
 
 @contextmanager
-def genesis_session(backend):
+def genesis_session(backend, *, seed=None):
     import genesis as gs
 
-    gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], logging_level="warning")
+    gs.init(backend={"cpu": gs.cpu, "gpu": gs.gpu}[backend], seed=seed, logging_level="warning")
     try:
         yield gs
     finally:

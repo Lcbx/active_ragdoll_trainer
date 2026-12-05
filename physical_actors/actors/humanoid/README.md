@@ -4178,3 +4178,94 @@ per posture in each held-out split with sample seed 907. All 72 passed.
 
 Keep the source labels for get-up evaluation. Relaxed drops dominate the bank,
 so report recovery on Walking falls as well as by posture.
+
+### P4b get-up pilot
+
+The get-up task samples the training split and starts each selected slot at rest.
+Motors control the free-root actor from that state. Body contacts are allowed
+while rising. The reward uses changes in normalized torso height, horizontal
+distance from the centre of mass to the midpoint of the feet, standing terms
+that gain weight as the actor rises, and a per-step time penalty.
+
+Success requires one continuous second sampled at 60 Hz with torso tilt below
+5 degrees, pelvis speed below 0.1 m/s, pelvis height within 0.10 m of nominal,
+both feet loaded at each physics tick, and no non-foot floor contact above the
+contact threshold. The bonus is paid once, and success and timeout are recorded
+separately. Replay runs the policy and baselines on identical bank rows and
+includes a nominal upright neutral-PD check.
+
+```powershell
+New-Item -ItemType Directory -Force build/p4b-get-up-pilot | Out-Null
+python -m physical_actors.eval.get_up --bank build/p4b-settled-final --output build/p4b-get-up-pilot/baselines-val.json
+python -m physical_actors.train.get_up --bank build/p4b-settled-final --output build/p4b-get-up-pilot/seed-43 --seed 43 --envs 256 --iterations 60
+# Compare saved checkpoints using --split val and --checkpoint, then replay
+# the selected checkpoint with --split test --per-posture 300.
+```
+
+By default the evaluator samples 24 starts per posture and includes Walking
+falls where available. Use `--per-posture 300` for the full held-out split.
+
+On CUDA, with sample seed 907, passive and neutral PD both timed out on all
+72 paired validation starts, with mean returns of -7.31 and -7.24. Neutral PD
+held standing on all 72 replicas of the nominal upright start and earned a
+mean return of +10.19. There were no simulator faults or invalid actions.
+
+The seed-43 PPO pilot trained from scratch for 60 updates with 256 CUDA
+environments and 24 control transitions per update (368,640 total).
+It used directional joint action scaling and the existing adaptive PPO schedule.
+The learning rate dropped to 1e-5 during the first update. All three saved
+checkpoints produced zero holds on the paired validation panel. The first
+saved checkpoint, `model_0.pt`, had the highest validation mean return
+(-7.2455 versus -7.2472 and -7.2521) and was selected for diagnostic test replay.
+
+On the full CUDA test split, all three controllers timed out on every
+start without simulator faults or invalid actions. The selected policy
+completed 0/300 prone, 0/300 supine, and 0/300 lateral get-ups. By source,
+it completed 0/79 Walking-derived falls and 0/821 relaxed drops. The
+largest normalized torso-height progress across the policy trials was
+0.217. The upright control passed on all 900 nominal replicas.
+Reports are in `build/p4b-get-up-pilot`, including `selected-test.json`.
+
+### P4b animation reset curriculum
+
+`Standing Up.fbx` supplies reset poses for training. Export the Mixamo clip
+with Blender, fit its body orientations to the humanoid hinges, and align each
+fitted pose to the floor by its lowest collider. The screen requires a maximum
+30-degree body orientation error, at most 0.20 m of vertical alignment, and no
+detected collider pairs at reset. Each accepted pose starts at rest. Choose a
+new destination for each screen to preserve earlier reset archives and reports.
+
+```powershell
+New-Item -ItemType Directory -Force build/p4b-get-up-clips | Out-Null
+blender --background --factory-startup --python-exit-code 1 --python tools/export_mixamo_motion.py -- "scenes/resources/Standing Up.fbx" build/p4b-get-up-clips/standing-up-source.json
+python -m physical_actors.refs.get_up build/p4b-get-up-clips/standing-up-source.json build/p4b-get-up-clips/screen
+python -m physical_actors.train.get_up --bank build/p4b-settled-final --clip-resets build/p4b-get-up-clips/screen/resets.npz --output build/p4b-get-up-clips/seed-43 --seed 43 --envs 256 --steps 32 --iterations 120
+```
+
+In the CUDA screen, 100 of 183 poses passed. The first third of training
+samples the 76 poses starting at or above 97.5% of nominal pelvis height.
+The second third adds ten more poses down to 90%. The final third samples all
+100 accepted poses for 75% of episode resets and settled fallen training
+states for the remaining 25%. The budget must allow at least one full episode
+per phase so each slot resets into every phase before training ends. With the
+default 12 s episodes, that requires 2,160 control steps per slot across all
+updates. The 14 low seated poses and 86 near-upright poses
+leave a gap through the middle of the rise. The screen measures static pose
+compatibility. `screen.json` also records hinges beyond the policy's target
+range, which are reachable as initial states under the mechanical limits.
+New get-up policies also observe ground-contact flags in the checkpoint's
+ordered link list. The evaluator supports version 1 get-up checkpoints with
+their original foot-only inputs. Use the original settled validation and test
+splits for evaluation.
+
+The seed-43 CUDA pilot used version 1 observations and completed 983,040
+control transitions over 120 updates.
+All 1,280 completed training episodes timed out. The final checkpoint and
+neutral PD both failed all 100 clip starts. The longest eligible hold was
+0.30 s for the policy and 0.18 s for neutral PD. Every accepted pose had at
+least two hinges outside the policy target range, including the right elbow.
+On the 72 settled validation starts, the final policy, passive and neutral PD
+all timed out, while the nominal upright check passed 72/72. Training and
+replay recorded no invalid actions or simulator faults. The validation gate
+was missed, so the pilot stopped before test replay. See `clip-119.json` and
+`val-119.json` in the run directory above.

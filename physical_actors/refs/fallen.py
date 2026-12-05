@@ -33,8 +33,8 @@ LIMITS = {
 }
 
 
-def load_bank(directory, split, contract):
-    """Return reset qpos and posture codes after checking split integrity and actor compatibility."""
+def load_bank(directory, split, contract, *, include_sources=False):
+    """Load verified reset poses, posture codes and optionally Walking frame IDs."""
     directory = Path(directory)
     if split not in QUOTAS:
         raise ValueError(f"unknown fallen reset split {split!r}")
@@ -50,6 +50,8 @@ def load_bank(directory, split, contract):
         raise ValueError("fallen reset split does not match its manifest")
     with np.load(path, allow_pickle=False) as archive:
         qpos, posture = archive["qpos"], archive["posture"]
+        if include_sources:
+            frames = archive["walking_frame"]
     low, high = np.array([joint["limits"] for joint in joints], dtype=qpos.dtype).T
     if (qpos.dtype.kind != "f" or qpos.ndim != 2 or qpos.shape[1] != len(joints) + 7 or not np.isfinite(qpos).all()
             or posture.shape != (len(qpos),) or posture.dtype.kind not in "iu"
@@ -60,6 +62,11 @@ def load_bank(directory, split, contract):
     if any(not (posture == code).any() or (posture == code).sum() != info["counts"][name]
            for code, name in enumerate(POSTURES)):
         raise ValueError("fallen reset posture counts do not match the manifest")
+    if include_sources:
+        if (frames.shape != posture.shape or frames.dtype.kind not in "iu" or (frames < -1).any()
+                or (frames >= 0).sum() != info["walking_falls"] or (frames == -1).sum() != info["relaxed_drops"]):
+            raise ValueError("fallen reset sources do not match the manifest")
+        return qpos, posture, frames
     return qpos, posture
 
 

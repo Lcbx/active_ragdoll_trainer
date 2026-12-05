@@ -73,6 +73,14 @@ class StandingConfig:
     step_and_stop: bool = False
     two_step: bool = False
 
+    def episode_timing(self):
+        if self.decimation < 1 or any(
+            not isfinite(value) or value <= 0 for value in (self.physics_dt, self.episode_seconds)
+        ):
+            raise ValueError("positive episode timing and decimation are required")
+        dt = self.physics_dt * self.decimation
+        return dt, ceil(self.episode_seconds / dt)
+
 
 START_STAGES = ((0.1, 5), (0.2, 10), (0.3, 15))
 START_SPEED_LIMIT = 0.3
