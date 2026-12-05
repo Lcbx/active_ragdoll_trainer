@@ -27,7 +27,8 @@ class StandingEnv(VecEnv):
     """Flat-ground task. Genesis must be initialized before construction."""
 
     def __init__(self, cfg: StandingConfig, *, initial_yaw=None, start_stage=0, pose_bank_seed=None,
-                 trial_seeds=None, trial_count=None, viewer_options=None, observation_noise_trial=None):
+                 trial_seeds=None, trial_count=None, viewer_options=None, observation_noise_trial=None,
+                 batch_dofs_info=False):
         if min(cfg.num_envs, cfg.decimation) < 1 or any(
             not isfinite(value) or value <= 0
             for value in (cfg.physics_dt, cfg.episode_seconds, cfg.illegal_contact_seconds)
@@ -75,7 +76,7 @@ class StandingEnv(VecEnv):
             sim_options=sim, show_viewer=viewer_options is not None, viewer_options=viewer_options,
             vis_options=gs.options.VisOptions(debug=True) if viewer_options is not None else None,
             rigid_options=gs.options.RigidOptions(
-                enable_self_collision=True, batch_dofs_info=cfg.domain_randomization,
+                enable_self_collision=True, batch_dofs_info=cfg.domain_randomization or batch_dofs_info,
                 batch_links_info=cfg.domain_randomization,
             ),
         )

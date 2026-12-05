@@ -88,6 +88,234 @@ def test_pushes_use_realized_masses_and_reset_only_selected_slots(genesis_cpu, m
     torch.testing.assert_close(env.push_impulse_per_mass[1:], retained, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(("peak_reward", "peak_term", "chest_descent"), [
+    ("additive", "head_peak", False), ("worst_normalized", "worst_normalized_peak", False),
+    ("additive", "head_peak", True),
+])
+def test_fall_training_handoff_preserves_state_and_resets_independently(
+    genesis_cpu, monkeypatch, peak_reward, peak_term, chest_descent
+):
+    import torch
+
+    from physical_actors.envs import fall
+    from physical_actors.tasks.fall import PILOT_SPLITS
+
+    def poses(_, env):
+        frames = list(PILOT_SPLITS["train"][0])
+        bank = env.reset_qpos.repeat(len(frames), 1)
+        bank[:, 2] += 0.02
+        return frames, bank
+
+    monkeypatch.setattr(fall, "screened_poses", poses)
+    if chest_descent:
+        monkeypatch.setattr(fall, "chest_descent_cost", lambda height, *_: torch.ones_like(height))
+    env = fall.FallEnv(StandingConfig(num_envs=2, episode_seconds=0.1), None, seed=3,
+                       peak_reward=peak_reward, chest_descent=chest_descent)
+    env.passive_left[:] = env.passive_left.new_tensor([2, 4])
+    actions = torch.full_like(env.previous_action, 0.3)
+    handoffs = []
+    enable = fall.enable_motors
+
+    def capture(env, ids):
+        qpos = env.robot.get_qpos().clone()
+        velocity = env.robot.get_dofs_velocity().clone()
+        enable(env, ids)
+        assert torch.equal(env.robot.get_qpos(), qpos)
+        assert torch.equal(env.robot.get_dofs_velocity(), velocity)
+        handoffs.extend(ids.tolist())
+
+    monkeypatch.setattr(fall, "enable_motors", capture)
+    _, rewards, done, extras = env.step(actions)
+    assert f"/reward/{peak_term}" in extras["log"]
+    assert ("/reward/chest_descent" in extras["log"]) == chest_descent
+    assert rewards.tolist() == [0, 0]
+    assert not done.any()
+    assert handoffs == [0]
+    assert env.previous_action.count_nonzero() == 0
+    assert env.robot.get_dofs_control_force(env.dofs)[1].count_nonzero() == 0
+    assert env.kick_delta_v.count_nonzero() == 0
+    _, _, _, extras = env.step(actions)
+    if chest_descent:
+        assert extras["log"]["/reward/chest_descent"].item() == -1
+    assert handoffs == [0, 1]
+    assert env.episode_length_buf.tolist() == [1, 0]
+    env.episode_length_buf[0] = env.max_episode_length - 1
+    env.peaks[:, 1] = 1000
+    _, _, done, extras = env.step(actions)
+    assert done.tolist() == extras["time_outs"].tolist() == [True, False]
+    assert env.episode_length_buf.tolist() == [0, 1]
+    assert env.robot.get_dofs_velocity()[0].count_nonzero() == 0
+    assert env.kick_delta_v[0].count_nonzero() > 0
+    assert env.previous_action[0].count_nonzero() == 0
+    assert env.peaks[0].count_nonzero() == 0
+    assert env.peaks[1, 1] >= 1000
+    torch.testing.assert_close(env.previous_action[1], actions[1])
+    env.passive_left[0] = 4
+    env.step(actions)
+    assert env.robot.get_dofs_control_force(env.dofs)[0].count_nonzero() == 0
+    assert env.kick_delta_v.count_nonzero() == 0
+    assert env.passive_left.tolist() == [2, 0]
+    env.landed.fill_(True)
+    env.reset_all()
+    torch.testing.assert_close(env.robot.get_qpos(), env.fall_poses[:2])
+    assert env.robot.get_dofs_velocity().count_nonzero() == 0
+    assert env.previous_action.count_nonzero() == 0
+    assert env.episode_length_buf.count_nonzero() == 0
+    assert env.landed.count_nonzero() == env.peaks.count_nonzero() == 0
+    assert torch.isin(env.passive_left, env.passive_options).all()
+    assert env.kick_delta_v.norm(dim=1).gt(0).all()
+    forces = actions.new_zeros((env.num_envs, env.n_links, 3))
+    expected = env._observations(forces, torch.zeros_like(forces[..., 0], dtype=torch.bool))
+    for name, value in env.get_observations().items():
+        torch.testing.assert_close(value, expected[name])
+    env.passive_left.fill_(4)
+    _, rewards, done, _ = env.step(actions)
+    assert rewards.tolist() == [0, 0]
+    assert not done.any()
+    assert env.robot.get_dofs_control_force(env.dofs).count_nonzero() == 0
+
+
+def test_fall_replay_keeps_finite_trials_after_nonfinite_handoff(genesis_cpu, monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    import torch
+
+    from physical_actors.envs import fall
+    from physical_actors.envs.standing import StandingEnv
+    from physical_actors.eval import fall as replay
+
+    env = StandingEnv(StandingConfig(num_envs=6))
+    checkpoint = tmp_path / "model.pt"
+    checkpoint.touch()
+    (tmp_path / "contract.json").write_text("{}")
+    reference = tmp_path / "walking.npz"
+    reference.touch()
+    monkeypatch.setattr(fall, "screened_poses", lambda *_: ([0, 1], env.reset_qpos.repeat(2, 1)))
+    monkeypatch.setattr(replay, "DIRECTIONS", {"forward": (0, 1, 0)})
+    tick = 0
+    step = env.scene.step
+
+    def advance():
+        nonlocal tick
+        step()
+        tick += 1
+
+    def inject(get_state, row, nonfinite):
+        def state(*args, **kwargs):
+            values = get_state(*args, **kwargs)
+            if tick == 2 and not args and not kwargs:
+                values = values.clone()
+                values[row, 0] = nonfinite
+            return values
+
+        return state
+
+    monkeypatch.setattr(env.scene, "step", advance)
+    monkeypatch.setattr(env.robot, "get_qpos", inject(env.robot.get_qpos, 0, float("nan")))
+    monkeypatch.setattr(env.robot, "get_dofs_velocity", inject(env.robot.get_dofs_velocity, 5, float("inf")))
+    control = env.robot.control_dofs_position
+
+    def check_targets(target, dofs, *, envs_idx):
+        assert 5 not in envs_idx.tolist()
+        assert target.isfinite().all()
+        control(target, dofs, envs_idx=envs_idx)
+
+    monkeypatch.setattr(env.robot, "control_dofs_position", check_targets)
+
+    def policy(obs):
+        assert len(obs) == 1
+        return env.neutral.new_zeros((len(obs), env.num_actions))
+
+    @contextmanager
+    def session(*args, **kwargs):
+        yield env, policy, checkpoint.name, {"genesis-world": "test"}, 0
+
+    monkeypatch.setattr(replay, "standing_session", session)
+    report = replay.evaluate(
+        checkpoint, reference, backend="cpu", frames=[0, 1], strengths=[0.8], passive_intervals=[2], seconds=1,
+        calibration=dict(backend="cpu", genesis_world="test", physics_dt_s=env.cfg.physics_dt, substeps=1, passed=True),
+    )
+    first, second = report["cases"]
+    assert first["handoff_qpos"] is first["handoff_dof_velocity"] is None
+    assert second["handoff_qpos"] is not None
+    assert first["max_paired_qpos_error"] == second["max_paired_dof_velocity_error"] == 0
+    assert [trial["outcome"] for trial in first["controllers"].values()] == ["simulator_fault", "ok", "ok"]
+    assert [trial["outcome"] for trial in second["controllers"].values()] == ["ok", "ok", "simulator_fault"]
+    assert [r["simulator_faults"] for r in report["summary"].values()] == [1, 0, 1]
+    json.dumps(report, allow_nan=False)
+
+
+def test_zero_fall_residual_matches_neutral_pd(genesis_cpu):
+    import numpy as np
+    import torch
+
+    from physical_actors.envs.fall import fall_position_targets
+    from physical_actors.envs.standing import StandingEnv
+    from physical_actors.eval.fall import _simulate
+
+    env = StandingEnv(StandingConfig(num_envs=3))
+    radius = 0.15
+    actions = env.neutral.new_tensor([-1., 0., 1.])[:, None].expand(-1, env.num_actions)
+    targets = fall_position_targets(env, actions, radius)
+    torch.testing.assert_close(targets[1], env.neutral, rtol=0, atol=0)
+    assert (targets[0] <= env.neutral).all() and (targets[2] >= env.neutral).all()
+    assert (targets[0] < env.neutral).any() and (targets[2] > env.neutral).any()
+    assert (targets - env.neutral).abs().max() <= radius + 1e-7
+    assert (targets >= env.low + env.cfg.action_margin_rad).all()
+    assert (targets <= env.high - env.cfg.action_margin_rad).all()
+
+    def zero(obs):
+        return env.neutral.new_zeros((len(obs), env.num_actions))
+
+    with torch.inference_mode():
+        loads, velocities, head, invalid, fault, *_, supported = _simulate(
+            env, zero, env.reset_qpos[None], env.neutral.new_tensor([[0.8, 0, 0]]),
+            passive_steps=4, steps=120, neutral_residual_rad=radius,
+        )
+    assert not (invalid | fault).any()
+    for metric in (loads, velocities, head, supported):
+        np.testing.assert_array_equal(metric[:, 1], metric[:, 2])
+
+
+def test_fall_leg_gain_ablation_scales_only_leg_motors_in_selected_slots(genesis_cpu):
+    import numpy as np
+    import torch
+
+    from physical_actors.envs.standing import StandingEnv
+    from physical_actors.eval.fall import _simulate
+
+    env = StandingEnv(StandingConfig(num_envs=6), batch_dofs_info=True)
+    legs = [i for i, joint in enumerate(env.contract["joints"])
+            if joint["body"] in {f"{link}_{side}" for link in ("thigh", "shin", "foot") for side in ("l", "r")}]
+    assert len(legs) == 12
+
+    def zero(obs):
+        return env.neutral.new_zeros((len(obs), env.num_actions))
+
+    scales = env.neutral.new_ones((6, env.num_actions))
+    scales[3, legs] = 0
+    scales[4, legs] = 0.5
+    initial_caps = env.robot.get_dofs_force_range(env.dofs)
+    for passive_steps, kick, lateral_scale in ((2, [0.8, 0, 0], 0.5), (4, [0, 0.8, 0], 1.0)):
+        scales[5, legs] = lateral_scale
+        with torch.inference_mode():
+            loads, velocities, _, invalid, faults, _, _, pairing, applied, _ = _simulate(
+                env, zero, env.reset_qpos[None], env.neutral.new_tensor([kick]),
+                passive_steps, steps=20, leg_gain_scales=(0, 0.5), lateral_leg_gain=0.5,
+            )
+        assert pairing == [0, 0]
+        assert applied == [lateral_scale]
+        assert not (invalid | faults).any()
+        for get_gain, nominal in ((env.robot.get_dofs_kp, env.kp), (env.robot.get_dofs_kv, env.kd)):
+            torch.testing.assert_close(get_gain(env.dofs), scales * nominal, rtol=0, atol=0)
+        for actual, nominal in zip(env.robot.get_dofs_force_range(env.dofs), initial_caps, strict=True):
+            torch.testing.assert_close(actual, nominal, rtol=0, atol=0)
+        np.testing.assert_array_equal(loads[:passive_steps, 1], loads[:passive_steps, 3])
+        assert not np.array_equal(velocities[passive_steps + 1:, 1], velocities[passive_steps + 1:, 3])
+        selected = 4 if lateral_scale == 0.5 else 1
+        np.testing.assert_array_equal(velocities[:, 5], velocities[:, selected])
+
+
 def test_push_heading_rotates_with_each_reset_yaw(genesis_cpu):
     from math import pi
 

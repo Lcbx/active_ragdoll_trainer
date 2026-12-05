@@ -288,7 +288,8 @@ def _rollout(env, policy, trials, **options):
 
 @contextmanager
 def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, backend, scenario, viewer_options=None,
-                     start_stage=None, observation_noise_trial=None):
+                     start_stage=None, observation_noise_trial=None, allow_fall_policy=False,
+                     batch_dofs_info=False):
     """Open the same policy and simulator for live playback and batched evaluation."""
     import genesis as gs
     from rsl_rl.models import MLPModel
@@ -309,6 +310,8 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
         if any(identity["versions"][name] != versions[name] for name in ("genesis-world", "rsl-rl-lib")):
             raise ValueError("checkpoint Genesis or RSL-RL version differs from evaluation")
         recorded = json.loads(contract_bytes)
+        if allow_fall_policy:
+            recorded.pop("fall_protection", None)
         if recorded["task"].get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & recorded["task"].keys():
             recorded["task"].update(LEGACY_SETTLING_RAMP)
         cfg = StandingConfig(**{key: value for key, value in recorded["task"].items() if key != "push_schedule"})
@@ -342,7 +345,8 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
         env = StandingEnv(cfg, initial_yaw=[yaw for _, yaw in trials], start_stage=start_stage,
                           trial_seeds=[seed for seed, _ in trials], trial_count=SPLIT_SIZE,
-                          viewer_options=viewer_options, observation_noise_trial=observation_noise_trial)
+                          viewer_options=viewer_options, observation_noise_trial=observation_noise_trial,
+                          batch_dofs_info=batch_dofs_info)
         policy = None
         policy_name = "zero_action"
         if checkpoint is not None:

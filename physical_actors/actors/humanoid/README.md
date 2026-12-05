@@ -2549,6 +2549,40 @@ nominal starts at four seconds. The advance criterion is at least 52/64
 quiet-before-push and supported recoveries in each of the six cells. The
 0.30 m/s cells, pushes at 0.10 seconds and off-balance starts probe transfer.
 
+The push branch delivered 3,232 impulses. The three policies completed
+7,680 paired CUDA rollouts on 64 test seeds per cell with zero simulator
+faults or invalid actions. Every nominal start was quiet and foot-supported
+before the four-second push. Each entry below counts final-second supported
+recoveries out of 64 trials.
+
+| Four-second push from a nominal start | m/s | Frozen P1a | No-push PPO | Push PPO |
+| --- | ---: | ---: | ---: | ---: |
+| Back-left | 0.25 | 64 | 64 | 23 |
+| Back-left | 0.275 | 51 | 0 | 0 |
+| Back-left | 0.30 | 0 | 0 | 0 |
+| Back | 0.25 | 64 | 64 | 64 |
+| Back | 0.275 | 64 | 40 | 1 |
+| Back | 0.30 | 0 | 0 | 0 |
+| Back-right | 0.25 | 64 | 64 | 64 |
+| Back-right | 0.275 | 64 | 64 | 64 |
+| Back-right | 0.30 | 64 | 64 | 64 |
+
+Push PPO passed three of the six primary cells, lost 155 late nominal
+recoveries with zero gains against frozen P1a, and lost 81 with one gain
+against the no-push continuation. All survivors completed the final
+supported window, so the loss reflects falls during the rollout. All three
+policies recovered on 64/64 push-free nominal trials. Push-free off-balance
+recovery was 49/64 for P1a, 47/64 for no-push PPO and 48/64 for push PPO.
+
+Early off-balance pushes yielded 258, 263 and 256 recoveries out of 576
+trials respectively across all nine cells. For late off-balance pushes,
+the outcomes were 370/441, 301/423 and 283/432 among trials that reached
+the push, respectively. Early nominal pushes yielded 7/576 for P1a and
+0/576 for each continuation. Per-cell results, delivery denominators and
+matched gains and losses are in `build/p3/settled-backward-pilot/paired-cells.csv`.
+Keep frozen P1a as the standing-controller baseline. The result covers one
+training seed, a fixed 50-update budget and clean sensed and physical conditions.
+
 #### Train recovery from varied starts and pushes
 
 `--p1b` trains from collision-screened poses with varied joint angles and
@@ -3510,6 +3544,334 @@ python -m build.p1b-curriculum-continuation.lateral_stance
 python -m build.p1b-curriculum-continuation.lateral_stance_audit
 ```
 
+## P4a paired fall baseline
+
+The fall replay uses the Walking clip only to choose the initial pose. A pose
+must pass the reference screen, match the active rig and joint order, and clear
+a collision query on the replay backend. Every trial starts at zero velocity.
+A one-tick horizontal force at each link's centre of mass applies the kick.
+Its nominal strength is the external impulse per unit actor mass. Contact and
+gravity also act during that tick.
+
+The three copies of each trial fall with zero motor torque for two or four
+120 Hz physics ticks (16.7 or 33.3 ms, including the kick tick). At takeover,
+the evaluator checks that all three copies have matching positions and
+velocities. Both driven copies enter position control with targets initialized
+at the current joint angles, without a physics step or a state write. They
+then receive neutral targets or the frozen policy's deterministic targets at
+60 Hz. The passive copy stays in zero-torque mode. All copies run for six
+seconds after takeover, including floor contacts that would end a standing
+episode.
+
+```powershell
+New-Item -ItemType Directory -Force build/p4a | Out-Null
+python -m physical_actors.refs.humanoid build/walking-reference
+python -m physical_actors.eval.contact_drop --backend cpu --output build/p4a/drop-cpu.json
+python -m physical_actors.eval.fall --checkpoint build/p1a/seed-0/model_149.pt --reference build/walking-reference/walking.npz --backend gpu --output build/p4a/paired-falls.json
+```
+
+The fall command calibrates contact loads on its selected backend at the
+checkpoint's physics interval. It drops a 5 kg sphere from 0.10, 0.30 and
+0.60 m and checks the summed vertical floor force over the first 50 ms of contact
+against the measured change in vertical momentum plus the weight impulse.
+CPU and CUDA passed at 120 Hz, with maximum relative balance error below
+0.001%. This checks the force scale and sampling interval for the simulated
+floor contacts. Per-link results integrate the magnitude of the sampled
+floor force. A whole-phase integral includes sustained support, and a
+first-contact integral covers only a complete 50 ms window within its phase.
+
+The report records initial and handoff states, first contacts by link and
+phase, peak floor loads, root downward speed immediately before the first
+non-foot contact, and whether root speed stayed below 0.1 m/s through the
+final second. Contacts use a 1 N threshold on the resultant link-floor
+force. A landing means at least one non-foot floor contact. The height
+diagnostic uses the head link origin. The report excludes self contacts from
+floor loads and lists invalid actions and simulator faults separately.
+A nonfinite handoff is a simulator fault for that controller trial. The
+other trials keep their outcomes, and the handoff comparison uses the
+finite controllers for each start. The stored passive handoff state is
+null if that state's positions or velocities are nonfinite.
+
+The CUDA baseline ran 352 matched starts per controller across 22 screened
+frames, four cardinal kick directions, two kick strengths (0.8 and 1.4 m/s),
+and two passive durations. The three copies of each start matched exactly at
+both handoff durations, and all 1,056 rollouts completed without simulator
+faults or invalid actions. All non-foot contacts began after takeover in
+this panel.
+
+| Controller | Landings | Settled landings | Settled without non-foot contact | Head peak p90 | Chest peak p90 | Pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Passive | 352 | 344 | 0 | 6.86 kN | 8.62 kN | 16.79 kN |
+| Neutral PD | 352 | 351 | 0 | 6.59 kN | 20.02 kN | 14.89 kN |
+| Frozen P1a | 343 | 334 | 9 | 11.12 kN | 14.94 kN | 6.43 kN |
+
+Load percentiles are over landings, with zero for links that never made
+floor contact. Across the 343 cases where P1a and passive both landed, the
+median paired peak changed by +1.06 kN at the head, +0.99 kN at the chest
+and −3.33 kN at the pelvis. Head contact was among the first non-foot
+contacts in 44 P1a trials, 39 neutral-PD trials and zero passive trials.
+Ties within a physics tick count for each link. The nine P1a trials that
+settled without a non-foot contact all had forward kicks.
+
+These are simulated collider loads at a fixed timestep on the provisional
+rig. The cardinal sweep is the development baseline.
+
+## P4a protection pilot
+
+The pilot starts with the frozen P1a actor and a fresh critic and optimizer.
+Each reset samples a screened Walking frame, a horizontal kick and a
+two- or four-tick passive duration. The kick acts on the first passive tick.
+Passive ticks advance in the normal batched physics loop and receive no
+policy control or reward. They provide the contact observations for the
+first active action. Each actor has six seconds of control after takeover.
+Floor contacts are allowed throughout, with a timeout at the horizon and
+early termination for invalid actions or simulator faults.
+
+The reward charges increases in the head peak above 7 kN, increases in
+chest peak, integrated head load and downward root speed at the first
+non-foot contact. It rewards head clearance when the chest is low and
+quiet cycles after a landing or with upright foot support. It also
+penalizes changes in the motor command. The actor observations match
+P1a, with no clip frame, kick schedule, or passive timer input.
+
+| Split | Walking frames | Kick offset from each cardinal direction | Kick strengths |
+| --- | --- | ---: | --- |
+| Train | 6, 8, 10, 12, 14, 17, 19, 21, 23, 25, 27, 29 | 0° | 0.8, 1.4 m/s |
+| Validation | 7, 11, 18, 22, 26 | +22.5° | 0.9, 1.5 m/s |
+| Test | 9, 13, 20, 24, 28 | −22.5° | 1.0, 1.6 m/s |
+
+Validation and test each use 80 matched starts per controller. A protected
+landing has its first non-foot contact after takeover, stays below 0.1 m/s
+root speed throughout the final second, and meets three load limits.
+The limits are 7 kN head peak, 9 kN chest peak and 70 N·s integrated head
+load over a complete first-contact window of 50 ms. They come from rounded
+90th percentiles of the passive development panel. A quiet upright recovery
+with foot support and no non-foot contact is counted separately. In each
+direction and strength cell, require 80% protected landings among the
+actual landings and 80% protected landings or standing recoveries among all
+starts. A cell needs at least one landing to demonstrate protection.
+
+```powershell
+python -m physical_actors.train.fall --warm-start build/p1a/seed-0/model_149.pt --reference build/walking-reference/walking.npz --output build/p4a/pilot-seed-43
+python -m physical_actors.eval.fall --checkpoint build/p1a/seed-0/model_149.pt --reference build/walking-reference/walking.npz --pilot-split val --output build/p4a/pilot-val-parent.json
+foreach ($iteration in 0, 50, 99) {
+    python -m physical_actors.eval.fall --checkpoint "build/p4a/pilot-seed-43/model_$iteration.pt" --reference build/walking-reference/walking.npz --pilot-split val --output "build/p4a/pilot-val-$iteration.json"
+}
+```
+
+For checkpoint selection, rank by validation cells passed, then total
+protected landings plus standing recoveries, then earlier iteration. Replay
+the selected checkpoint and frozen P1a on the test split and report passive
+and neutral PD from the same starts. These splits use one clip and fixed
+dynamics. Passing would establish performance on this panel.
+
+The CUDA pilot used seed 43, 2,048 environments, 24 transitions per
+environment per update and 100 PPO updates. The 4.92 million transitions
+represent about 22.8 aggregate simulated actor-hours, including the passive
+intervals. The fixed learning rate was 3e-5 and the initial action standard
+deviation was a quarter of the saved P1a value.
+
+| Validation checkpoint | Protected landings | Standing recoveries | Cells passed |
+| --- | ---: | ---: | ---: |
+| Frozen P1a | 51/80 | 5/80 | 4/8 |
+| After one update (`model_0`) | 50/80 | 6/80 | 4/8 |
+| `model_50` | 47/80 | 7/80 | 3/8 |
+| `model_99` | 46/80 | 6/80 | 3/8 |
+
+Mean training return rose from 4.11 when episodes first finished to 6.04 at
+the end. The later checkpoints passed fewer validation cells. At
+`model_99`, validation head peak p90 fell from 12.04 to 8.36 kN relative
+to frozen P1a, while chest peak p90 rose from 10.16 to 13.90 kN.
+The selection rule chose `model_0`. The pilot was launched before the
+constructor was updated to return the falling pose observation on its
+first passive transition. This only affects the initial passive
+transition. Motor control begins after the passive ticks in both versions.
+
+```powershell
+python -m physical_actors.eval.fall --checkpoint build/p1a/seed-0/model_149.pt --reference build/walking-reference/walking.npz --pilot-split test --output build/p4a/pilot-test-parent.json
+python -m physical_actors.eval.fall --checkpoint build/p4a/pilot-seed-43/model_0.pt --reference build/walking-reference/walking.npz --pilot-split test --output build/p4a/pilot-test-0.json
+```
+
+| Test controller | Protected landings | Standing recoveries | Cells passed | Head peak p90 | Chest peak p90 | Pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Passive | 58/80 | 0/80 | 4/8 | 7.01 kN | 9.16 kN | 16.93 kN |
+| Neutral PD | 57/80 | 0/80 | 4/8 | 7.17 kN | 11.37 kN | 13.47 kN |
+| Frozen P1a | 58/80 | 0/80 | 4/8 | 11.70 kN | 11.92 kN | 9.65 kN |
+| Selected pilot | 58/80 | 0/80 | 5/8 | 12.61 kN | 10.17 kN | 11.71 kN |
+
+Both reports had identical reset and handoff states for all 80 starts,
+and zero invalid actions or simulator faults. The pilot gained one
+protected landing in the weaker left cell, moving the cell from seven to
+eight successes, and lost one in the stronger left cell. Its chest load
+tail improved and its head and pelvis load tails worsened. Retain the
+frozen controllers as baselines and keep the P4a protection gate open.
+
+## P4a impact sequence and peak reward
+
+Replay the final additive checkpoint and frozen P1a on the same validation
+falls. The reports identify the first physics tick on which a non-foot
+link reaches 1 kN of sampled floor load, with all simultaneous links
+listed. They also record the chest link origin's world velocity just before
+its first 1 kN tick, and the sum of sampled upper- and lower-arm loads
+integrated up to that tick. The diagnostic cutoff leaves the landing and
+settling criteria intact.
+
+```powershell
+python -m physical_actors.eval.fall --checkpoint build/p1a/seed-0/model_149.pt --reference build/walking-reference/walking.npz --pilot-split val --output build/p4a/impact-parent.json
+python -m physical_actors.eval.fall --checkpoint build/p4a/pilot-seed-43/model_99.pt --reference build/walking-reference/walking.npz --pilot-split val --output build/p4a/impact-99.json
+```
+
+In 15 of 74 shared landings the trained actor lowered the head peak and
+raised the chest peak by more than 1 kN each. Ten of those were forward
+kicks. On 13 of the 14 where both controllers had a hard chest contact,
+the trained actor's chest was descending faster before that tick. The
+median over those same 14 starts rose from 1.80 to 3.60 m/s. Arm load before
+the chest tick decreased in 7 of the 14 pairs. On frame 11 with the weaker
+forward kick and four passive ticks, first hard contact moved from the
+right upper arm to the pelvis. The first hard chest contact came at the
+same time, 1.333 s after takeover, with downward chest speed rising from
+1.00 to 4.25 m/s and the chest peak rising by 14.55 kN. The contact sequence
+shows a change in how the body lands, with no consistent increase in early
+arm loading across these pairs.
+
+The matched pilot reruns the additive objective with the corrected initial
+fall observation. Its comparison branch uses `--peak-reward worst_normalized`.
+The new term charges -2 times the increase in the running maximum of
+`head_peak / 7000` and `chest_peak / 9000` (forces in N). Each peak starts
+at zero at takeover, and only increases in the worse ratio earn a penalty.
+The branch therefore charges a dominant head peak even below 7 kN. The
+integrated head load, downward speed, clearance, settling and action-rate
+terms stay as in the original pilot. Both branches use the same parent,
+reset pool, seed, optimizer settings and 4.92M-transition CUDA budget.
+
+```powershell
+foreach ($mode in 'additive', 'worst_normalized') {
+    python -m physical_actors.train.fall --warm-start build/p1a/seed-0/model_149.pt --reference build/walking-reference/walking.npz --peak-reward $mode --output "build/p4a/reward-v2-$mode-seed-43"
+    foreach ($iteration in 0, 50, 99) {
+        python -m physical_actors.eval.fall --checkpoint "build/p4a/reward-v2-$mode-seed-43/model_$iteration.pt" --reference build/walking-reference/walking.npz --pilot-split val --output "build/p4a/reward-v2-$mode-val-$iteration.json"
+    }
+}
+```
+
+| Validation checkpoint | Protected landings | Standing recoveries | Cells passed | Worse normalized peak p90 | Head peak p90 | Chest peak p90 | Pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Frozen P1a | 51/80 | 5/80 | 4/8 | 1.76 | 12.04 kN | 10.16 kN | 7.07 kN |
+| Additive, `model_0` | 48/80 | 6/80 | 3/8 | 1.81 | 11.93 kN | 12.81 kN | 5.05 kN |
+| Additive, `model_50` | 44/80 | 7/80 | 2/8 | 1.67 | 10.33 kN | 14.14 kN | 9.67 kN |
+| Additive, `model_99` | 47/80 | 2/80 | 3/8 | 1.59 | 8.60 kN | 14.04 kN | 6.59 kN |
+| Worst normalized, `model_0` | 48/80 | 6/80 | 3/8 | 1.83 | 11.65 kN | 12.76 kN | 5.09 kN |
+| Worst normalized, `model_50` | 46/80 | 7/80 | 3/8 | 1.73 | 8.63 kN | 14.62 kN | 6.40 kN |
+| Worst normalized, `model_99` | 47/80 | 6/80 | 3/8 | 1.48 | 8.36 kN | 13.28 kN | 9.47 kN |
+
+Load percentiles are over landings. The worse normalized peak is calculated
+per landing before taking its percentile. The final normalized checkpoint
+improved that percentile relative to the final additive checkpoint, with
+a higher pelvis load tail and the same protected landing count. All
+checkpoints used identical reset and handoff states with zero faults or
+invalid actions. The original validation ranking selected `model_0` from
+both branches. Within each branch, mean training return rose from its first
+completed episodes to the final update (4.08 to 5.87 additive, 3.94 to
+5.95 worst normalized). The reward scales differ across branches.
+
+```powershell
+foreach ($mode in 'additive', 'worst_normalized') {
+    python -m physical_actors.eval.fall --checkpoint "build/p4a/reward-v2-$mode-seed-43/model_0.pt" --reference build/walking-reference/walking.npz --pilot-split test --output "build/p4a/reward-v2-$mode-test.json"
+}
+```
+
+| Controller on the fixed 80-start test panel | Protected landings | Cells passed | Head peak p90 | Chest peak p90 | Pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Passive | 58/80 | 4/8 | 7.01 kN | 9.16 kN | 16.93 kN |
+| Neutral PD | 57/80 | 4/8 | 7.17 kN | 11.37 kN | 13.47 kN |
+| Frozen P1a | 58/80 | 4/8 | 11.70 kN | 11.92 kN | 9.65 kN |
+| Additive, selected | 58/80 | 4/8 | 11.66 kN | 8.93 kN | 11.67 kN |
+| Worst normalized, selected | 58/80 | 4/8 | 12.40 kN | 8.93 kN | 11.66 kN |
+
+Both trained actors protected the same trials. Relative to frozen P1a
+they gained one protected landing and lost one. Both trained actors and
+P1a passed both backward and both right cells. Each protected 4/10 in
+both forward cells and 7/10 in both left cells. All 80 trials per
+controller landed, with zero simulator faults or invalid actions. The
+test panel was reused from the original pilot. This single-seed
+comparison provides no gate improvement, and the lower chest load tail
+came with a higher pelvis load tail for both trained actors. Retain the
+frozen baseline and keep the P4a protection gate open.
+
+## P4a chest descent pilot
+
+The additive reward gains one optional term, `--chest-descent`. At each
+physics tick it uses the pre-tick world height and downward speed of the
+chest link origin. The height multiplier ramps from zero at 0.55 m to
+one at 0.30 m. The reward subtracts the squared downward speed in excess of
+0.5 m/s, capped at 4 m/s before subtracting the threshold, multiplied by
+the height multiplier and physics interval. It applies under policy
+control through the first tick with a sampled chest load of at least
+1 kN. The running chest peak disables it on subsequent ticks. The actor
+observation layout and the protection gate are unchanged.
+
+The CUDA pilot matches the additive branch's seed 43, warm start, reset
+pool, PPO settings and 4,915,200-transition budget. Select from updates
+0, 50 and 99 using validation cells passed, then protected landings plus
+standing recoveries, then the earlier checkpoint. The confirmation panel
+uses the original held-out test poses with a +35° offset from the cardinal
+directions and kick speeds of 1.1 and 1.7 m/s. Its 80 starts cover both
+passive intervals. Use it after selection and compare against selected
+additive, frozen P1a, neutral PD and passive ragdoll.
+
+```powershell
+python -m physical_actors.train.fall --warm-start build/p1a/seed-0/model_149.pt --reference build/walking-reference/walking.npz --chest-descent --output build/p4a/chest-descent-seed-43
+foreach ($iteration in 0, 50, 99) {
+    python -m physical_actors.eval.fall --checkpoint "build/p4a/chest-descent-seed-43/model_$iteration.pt" --reference build/walking-reference/walking.npz --pilot-split val --output "build/p4a/chest-descent-val-$iteration.json"
+}
+```
+
+| Chest descent validation checkpoint | Protected landings | Standing recoveries | Cells passed | Head peak p90 | Chest peak p90 | Pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| After one update (`model_0`) | 48/74 | 6/80 | 3/8 | 11.98 kN | 11.98 kN | 5.14 kN |
+| `model_50` | 46/73 | 7/80 | 3/8 | 9.06 kN | 15.27 kN | 8.65 kN |
+| `model_99` | 46/75 | 5/80 | 3/8 | 8.08 kN | 13.97 kN | 8.87 kN |
+
+Validation selected `model_0` again. The training return rose from
+3.47 as episodes first completed to 5.30 at the end. At update 99 the
+chest peak tail on forward landings shared with the matched additive
+checkpoint fell from 15.09 to 14.26 kN, while the pelvis tail rose from
+7.43 to 10.82 kN. There were 15 forward trials with a hard chest hit
+under both controllers. The median paired change in pre-impact downward
+chest speed was −0.11 m/s, and the median speeds on those trials
+were 2.70 and 3.87 m/s, respectively. Neither forward cell passed at any
+of the three validation checkpoints.
+
+```powershell
+$checkpoints = @{
+    parent = 'build/p1a/seed-0/model_149.pt'
+    additive = 'build/p4a/reward-v2-additive-seed-43/model_0.pt'
+    descent = 'build/p4a/chest-descent-seed-43/model_0.pt'
+}
+foreach ($name in $checkpoints.Keys) {
+    python -m physical_actors.eval.fall --checkpoint $checkpoints[$name] --reference build/walking-reference/walking.npz --pilot-split confirm --output "build/p4a/chest-confirm-$name.json"
+}
+```
+
+| Controller on the 80-start confirmation panel | Protected landings | Cells passed | Head peak p90 | Chest peak p90 | Pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Passive | 66/80 | 6/8 | 7.07 kN | 6.51 kN | 19.84 kN |
+| Neutral PD | 70/80 | 6/8 | 5.14 kN | 8.19 kN | 12.64 kN |
+| Frozen P1a | 52/80 | 3/8 | 11.38 kN | 15.48 kN | 10.20 kN |
+| Selected additive | 50/80 | 3/8 | 12.35 kN | 13.71 kN | 10.05 kN |
+| Selected chest descent | 49/80 | 3/8 | 12.36 kN | 13.72 kN | 9.91 kN |
+
+Reset and handoff states matched across reports. All trials landed, with
+zero invalid actions or simulator faults. Both trained policies protected
+the same 11 forward falls out of 20, and neutral PD protected all 20.
+The median paired change in downward
+chest speed just before hard contact on those 20 starts was +0.0002 m/s.
+The descent branch gained no protections and lost one relative to
+additive, on a weaker rightward kick. The passive and neutral PD
+controllers protected more landings under the head and chest criteria
+while taking higher pelvis loads. This single-seed pilot used new kicks
+on the same test poses and supplies no evidence for adopting the reward
+or closing the P4a gate.
+
 ## Live standing scene
 
 Open the native Genesis viewer with the humanoid and floor collision shapes.
@@ -3534,3 +3896,281 @@ default. Observation noise uses the report row's original split seed and slot,
 including on restart. The outcome can differ from the saved batch, especially
 when using a different backend or when the policy samples actions. To use the
 trained policy, make its checkpoint and adjacent `contract.json` available.
+## P4a neutral-PD residual pilot
+
+The policy starts with a zero mean correction at handoff. It retains the
+standing actor's observation normalizer, hidden layers and scaled exploration
+standard deviation. Each clipped action adjusts its neutral joint target by
+at most 0.15 rad, with the same joint-limit margin as standing. The fall
+checkpoint records the residual radius and replay reads it from the contract.
+The actor uses the existing proprioceptive observations and receives no kick
+direction or timing input.
+
+The single-seed CUDA pilot uses the original additive reward and the same
+budget as the previous P4a runs. Pelvis load is an evaluation metric. On the
+paired validation panel, compare the pre-update checkpoint with neutral PD
+and check that their outcomes and measurements agree. For learned checkpoints
+with no invalid actions or simulator faults, rank first by how many forward
+cells retain the neutral-PD count of protected landings or standing recoveries,
+then by rightward cells passed, rightward successes, all cells passed and
+lower pelvis peak p90 among shared landings. Evaluate the selected checkpoint
+on the test pose bank with a fresh 33° heading offset and 1.15 and 1.65 m/s
+kicks. Both rightward cells must meet the 80% gate and both forward cells must
+retain their success counts to justify broadening training.
+
+```powershell
+python -m physical_actors.train.fall --warm-start build/p1a/seed-0/model_149.pt --reference build/walking-reference/walking.npz --output build/p4a/neutral-residual-seed-43 --neutral-residual-rad 0.15
+python -m physical_actors.eval.fall --checkpoint build/p4a/neutral-residual-seed-43/model_initial.pt --reference build/walking-reference/walking.npz --pilot-split val --output build/p4a/neutral-residual-val-initial.json
+foreach ($iteration in 0, 50, 99) {
+    python -m physical_actors.eval.fall --checkpoint "build/p4a/neutral-residual-seed-43/model_$iteration.pt" --reference build/walking-reference/walking.npz --pilot-split val --output "build/p4a/neutral-residual-val-$iteration.json"
+}
+python -m physical_actors.eval.fall --checkpoint build/p4a/neutral-residual-seed-43/model_99.pt --reference build/walking-reference/walking.npz --pilot-split residual-confirm --output build/p4a/neutral-residual-confirm-99.json
+```
+
+The pre-update actor and neutral PD had identical validation outcomes and
+head, chest and pelvis measurements across 80 starts. The only report
+differences were in foot loads, at most 0.00049 N on peaks and 0.000062 N·s
+on integrals. The CPU integration test also matched per-tick loads and
+velocities exactly.
+
+Training completed 100 PPO updates with 2,048 actors and 24 control steps per
+update, totaling 4,915,200 steps (22.8 aggregate simulated actor-hours).
+Mean episode return was 5.08 when the first episodes finished and 5.02 at
+the end. There were no logged simulator faults or invalid actions.
+
+| Validation controller | Protected / 80 | Cells passed / 8 | Forward weak / strong | Right weak / strong | Chest peak p90 | Pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Neutral PD | 50 | 2 | 9 / 7 | 6 / 3 | 19.79 kN | 14.61 kN |
+| Residual update 0 | 48 | 2 | 9 / 6 | 6 / 3 | 19.88 kN | 14.86 kN |
+| Residual update 50 | 47 | 1 | 9 / 6 | 5 / 6 | 17.24 kN | 14.66 kN |
+| Residual update 99 | 50 | 2 | 9 / 7 | 4 / 6 | 17.50 kN | 14.61 kN |
+
+Each cell has ten starts. All actors landed, with no simulator faults or
+invalid actions. The ranking selected update 99, the only trained checkpoint
+to retain the neutral-PD protection count in both forward cells. It doubled
+the stronger rightward cell's count while losing two weaker rightward
+protections. Both rightward cells fell short of eight protected landings.
+The checkpoint suffix is the zero-based PPO update index.
+
+On confirmation, all 80 starts per controller landed without faults or invalid
+actions. The residual retained all 20 forward protections and raised the
+stronger rightward cell from 7/10 to 8/10. The weaker rightward cell stayed at
+6/10, below the stage target. Across the whole panel it gained three protected
+landings and lost four relative to neutral PD.
+
+| Confirmation controller | Protected / 80 | Cells passed / 8 | Forward weak / strong | Right weak / strong | Head peak p90 | Chest peak p90 | Pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Passive | 68 | 5 | 10 / 10 | 10 / 10 | 6.71 kN | 8.04 kN | 18.92 kN |
+| Neutral PD | 68 | 6 | 10 / 10 | 6 / 7 | 5.39 kN | 9.62 kN | 13.78 kN |
+| Residual update 99 | 67 | 6 | 10 / 10 | 6 / 8 | 5.85 kN | 9.73 kN | 10.26 kN |
+
+Across the 80 shared landings the pelvis peak p90 dropped by 26% on
+confirmation, with a median paired drop of 0.25 kN. The validation pelvis
+p90 was essentially unchanged. The confirmation varied headings and
+strengths on the existing held-out poses and used one trained seed. Keep
+neutral PD and the residual checkpoint as paired baselines for P4a.
+
+## P4a rightward landing diagnosis
+
+Reanalyzed the saved update-99 validation and confirmation reports from the
+neutral-PD residual pilot. Both reports contain 80 exactly paired handoff states
+with no invalid actions or simulator faults. The analysis checked each
+protection criterion independently and reproduced the saved protection flag on
+every rightward replay. Planar kick strengths differ between the panels.
+
+| Rightward cell | Passive protected / 10 | Neutral PD protected / 10 | Residual protected / 10 | Shared active misses |
+| --- | ---: | ---: | ---: | ---: |
+| Validation 0.90 m/s | 8 | 6 | 4 | 4 |
+| Validation 1.50 m/s | 10 | 3 | 6 | 4 |
+| Confirmation 1.15 m/s | 10 | 6 | 6 | 4 |
+| Confirmation 1.65 m/s | 10 | 7 | 8 | 2 |
+
+On weaker confirmation kicks, neutral PD exceeded the 9 kN chest limit in all
+four misses and also exceeded the 7 kN head limit in two. The residual exceeded
+the chest limit in three and the head limit in the remaining one. All four
+starts settled under every controller, cleared the head first-window limit and
+had no non-foot contact in the passive interval. In validation, both active
+controllers exceeded the chest limit in all four shared weaker misses. The
+residual exceeded it on two additional starts that neutral PD protected.
+
+| Shared weaker misses | Measurement | Passive | Neutral PD | Residual |
+| --- | --- | ---: | ---: | ---: |
+| Validation (4 starts) | Chest descent speed before first hard chest contact, median | 1.11 m/s | 4.30 m/s | 4.30 m/s |
+| | Arm floor load accumulated before that contact, median | 62.45 N·s | 0.00 N·s | 0.00 N·s |
+| Confirmation (4 starts) | Chest descent speed before first hard chest contact, median | 1.58 m/s | 4.34 m/s | 4.17 m/s |
+| | Arm floor load accumulated before that contact, median | 98.21 N·s | 1.97 N·s | 21.98 N·s |
+
+Hard contact here means a sampled floor load of at least 1 kN. The arm
+measurement sums per-arm load magnitudes over time and excludes the first
+hard chest contact tick. It is not a net impulse. On the four shared weaker
+misses in each panel, the first hard non-foot contact under passive ragdoll
+was a thigh or shin on all eight starts, 0.33–0.45 s after handoff. Under
+either active controller it was the pelvis, chest, arm or some combination
+of these, 0.92–1.07 s after handoff.
+
+Arm-first contact alone was insufficient. On confirmation frame 24 with two
+passive ticks, the residual's right forearm crossed 1 kN three physics ticks
+before the chest and the chest was descending more slowly than under neutral
+PD (3.07 vs 4.27 m/s). Its chest peak still rose from 10.90 to 16.47 kN.
+The saved measurements establish a difference in landing sequence and speed.
+They cannot attribute it to a particular motor or gain.
+
+Screen lower leg motor gains from handoff as a neutral-PD ablation. Keep
+arm and trunk gains fixed, preserve the paired start states, and track whether
+earlier lower-body contact reduces chest descent and peak loads without raising
+head loads or losing forward protections. Use the existing validation set to
+choose whether to pursue a controller that softens the legs based on observed
+body state. Confirm on fresh kicks with no kick metadata supplied to the
+controller. This diagnosis used existing replays and made no controller changes.
+
+## P4a leg motor gain screen
+
+The fall evaluator can add paired neutral-PD controllers that scale both the
+position and velocity gains for the 12 hip, knee and ankle hinges after passive
+handoff. Neutral targets, upper-body gains, torque caps and the free-root rig
+are shared with neutral PD. Zero gain disables active control in the legs.
+All controller modes use the same screened poses, kicks and passive durations.
+The evaluation reports the affected joints and gain settings.
+
+```powershell
+python -m physical_actors.eval.fall --checkpoint build/p4a/neutral-residual-seed-43/model_99.pt --reference build/walking-reference/walking.npz --pilot-split val --leg-gain-scales 0 0.25 0.5 0.75 --output build/p4a/leg-gain-val.json
+```
+
+The CUDA validation sweep ran 560 rollouts across 80 paired starts, with no
+simulator faults or invalid actions. Handoff position and velocity matched
+exactly across controllers. The three existing controllers reproduced their
+saved validation outcomes, with load differences limited to sub-millinewton
+rounding at the feet. Every trial landed.
+
+| Validation controller | Protected / 80 | Cells passed / 8 | Forward weak / strong | Right weak / strong | Right head / chest peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Passive | 70 | 7 | 10 / 10 | 8 / 10 | 4.52 / 5.32 kN |
+| Neutral PD | 50 | 2 | 9 / 7 | 6 / 3 | 7.57 / 20.84 kN |
+| Learned residual | 50 | 2 | 9 / 7 | 4 / 6 | 6.97 / 15.14 kN |
+| Zero leg gains | 66 | 5 | 9 / 10 | 6 / 9 | 9.99 / 3.74 kN |
+| Quarter leg gains | 67 | 6 | 8 / 8 | 10 / 10 | 1.95 / 4.68 kN |
+| Half leg gains | 75 | 7 | 9 / 7 | 10 / 10 | 2.83 / 3.76 kN |
+| Three-quarter leg gains | 73 | 8 | 10 / 9 | 9 / 8 | 4.92 / 9.12 kN |
+
+Half gains rescued 11 rightward starts and lost none against neutral PD.
+Forward protection counts were unchanged, with three gains and three losses
+on paired starts. Three-quarter gains preserved each forward protection and
+added three. Quarter gains lost one net protection in the weaker forward cell.
+
+The rightward improvement at half gains came with a different contact
+sequence from passive ragdoll. Thigh or shin did not participate in first hard
+contact for either half gains or neutral PD. With half gains, the first hard
+non-foot contact occurred earlier (median 0.83 versus 0.92 s after handoff),
+hard chest contact came later (1.45 versus 1.00 s), and the median chest
+descent speed before that contact dropped from 4.21 to 0.67 m/s. Median
+integrated arm floor load before hard chest contact rose from 11 to 491 N·s.
+Zero gains on the legs produced leg-first hard contact on all 20 rightward
+starts and raised rightward head peak p90. Earlier leg-first impact alone
+did not predict protection.
+
+For confirmation, compare both fixed scales that met the rightward and
+forward count criteria with a state-triggered half-gain variant. This variant
+selects half gains at handoff if the magnitude of pelvis-local lateral
+velocity is at least 0.5 m/s and at least 1.2 times the magnitude of local
+fore-aft velocity. Otherwise it selects full gains. The chosen value holds
+for the rest of the replay and is recorded per case. The rule uses measured
+root motion and receives no kick metadata. The confirmation panel uses the
+existing held-out pose bank with a fresh −18° heading offset, 1.05 and
+1.55 m/s kicks, and both passive durations.
+
+```powershell
+python -m physical_actors.eval.fall --checkpoint build/p4a/neutral-residual-seed-43/model_99.pt --reference build/walking-reference/walking.npz --pilot-split leg-gain-confirm --leg-gain-scales 0.5 --lateral-leg-gain 0.5 --output build/p4a/leg-gain-confirm.json
+python -m physical_actors.eval.fall --checkpoint build/p4a/neutral-residual-seed-43/model_99.pt --reference build/walking-reference/walking.npz --pilot-split leg-gain-confirm --leg-gain-scales 0.75 --output build/p4a/leg-gain-confirm-075.json
+```
+
+Confirmation used CUDA and evaluated all six controllers over the same 80
+starts. The two reports had identical handoff states and baseline outcomes.
+Every controller landed on all 80 starts, with no simulator faults or
+invalid actions. The state trigger selected half gains on all 40 lateral
+starts and full gains on all 40 forward and backward starts. It reproduced
+the selected fixed controller's protection outcome and head, chest and pelvis
+peak loads on every case.
+
+| Confirmation controller | Protected / 80 | Cells passed / 8 | Forward weak / strong | Right weak / strong | Overall head / chest / pelvis peak p90 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Passive | 64 | 6 | 6 / 8 | 10 / 8 | 7.55 / 8.64 / 16.98 kN |
+| Neutral PD | 53 | 4 | 8 / 8 | 7 / 4 | 7.37 / 13.22 / 15.40 kN |
+| Learned residual | 54 | 3 | 8 / 7 | 6 / 5 | 6.96 / 13.21 / 10.86 kN |
+| Half leg gains | 76 | 8 | 9 / 9 | 10 / 10 | 3.02 / 7.18 / 9.08 kN |
+| Lateral trigger | 75 | 8 | 8 / 8 | 10 / 10 | 4.15 / 6.95 / 10.06 kN |
+| Three-quarter leg gains | 73 | 8 | 10 / 8 | 10 / 8 | 4.87 / 8.04 / 14.53 kN |
+
+Fixed half gains and the lateral trigger rescued all nine rightward misses
+from full neutral PD. Rightward chest peak p90 dropped from 20.98 to 3.83 kN
+under both. The fixed half-gain variant gained four forward protections and
+lost two relative to neutral PD. The lateral trigger preserved each forward
+outcome, as did fixed three-quarter gains, which added two forward
+protections. Fixed three-quarter gains cleared all eight cells on both
+panels, while fixed half gains had the highest total protection on
+confirmation and lower head and pelvis load tails overall.
+
+These are replay controllers with fixed neutral targets. The pilot gate
+was met for the screened Walking pose family and tested kicks. It did not
+test later onset of lateral motion after handoff, other clips, lean starts,
+or get-up from the settled states. No PPO training was used in this gain
+screen. The settled states from these rollouts provide candidates for a
+separately screened P4b reset buffer.
+
+### P4b settled-state reset bank
+
+Generate the Walking reference first if it does not exist. Use the writable
+Genesis cache settings above and give the bank generator a new output directory.
+
+```powershell
+python -m physical_actors.refs.humanoid build/walking-reference
+python -m physical_actors.refs.fallen build/walking-reference/walking.npz build/p4b-settled-seed-0 --batch 2048
+```
+
+By default the bank contains 2,800 starts per posture in training and 300 per
+posture in each held-out split. For a smaller integration run, set
+`--per-posture` and use a smaller even batch. The manifest records the requested
+and resolved backends, tool versions, seed, rig and reference hashes, split
+counts, and file hashes.
+
+Each split starts with paired Walking falls using passive motors and the fixed
+three-quarter leg-gain controller. The controller runs for the P4a horizon,
+then releases the motors and settles for another four seconds. The three
+splits draw Walking poses from disjoint frame sets. Random relaxed-motor drops
+with independent seeded streams fill the remaining quotas. The initial drops
+vary joint angles, yaw, tilt and release height, and sample toward postures
+whose quotas are still open. Initial self-contact penetration above 5 mm
+rejects the drop before simulation.
+
+The chest and pelvis must agree on prone, supine or lateral orientation, and
+the actor must have non-foot floor support. Every link must stay below 0.08 m/s
+and 0.35 rad/s throughout the last half second, with hinge speeds below
+0.35 rad/s. An analytic check uses the rig's box, capsule and sphere geometry
+against the floor. Candidate poses within the solver contact tolerance are
+lifted just clear of the floor after any small joint-limit corrections. Each
+saved row then passes a separate half-second replay from zero velocity with
+relaxed motors. The replay checks pose and zero-velocity reproduction, limits
+floor and self-contact depth to 5 mm, and rejects more than 2 cm of link drift,
+0.25 m/s of link speed, or 1 rad/s of link or hinge speed. A duplicate check
+bins pelvis-local gravity and joint angles across all splits.
+
+`physical_actors.refs.fallen.load_bank(directory, split, contract)` checks the
+split checksum and actor identity and returns the reset positions and integer
+posture codes in prone, supine, lateral order. Positions are metres, followed
+by the WXYZ root quaternion and ordered hinge angles in radians. All starts
+use zero generalized velocity. Each archive also retains the source pose,
+kick, Walking frame (`-1` for a drop), passive ticks, gain and reset diagnostics.
+
+The seed-0 run at `build/p4b-settled-final` completed on CUDA with Genesis
+World 1.5.0. All 10,200 saved states passed the reset replay and had distinct
+quantized state keys. The deepest floor contact during replay was 2.73 mm and
+the largest link drift was 19.98 mm. A separate CPU replay checked 12 starts
+per posture in each held-out split with sample seed 907. All 72 passed.
+
+| Split | Saved per posture | Walking falls | Relaxed drops |
+| --- | ---: | ---: | ---: |
+| Training | 2,800 | 212 | 8,188 |
+| Validation | 300 | 73 | 827 |
+| Test | 300 | 79 | 821 |
+
+Keep the source labels for get-up evaluation. Relaxed drops dominate the bank,
+so report recovery on Walking falls as well as by posture.
