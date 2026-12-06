@@ -58,6 +58,18 @@ the experiment history, commands, and setup details.
 
 ### 1. Establish the moving-handoff benchmark
 
+The CPU development panel ran 55 handoffs across all five baselines.
+Each pair matched exactly in pose and velocity at takeover. P1a and P1b
+recovered on 13 and 14 trials, respectively. P1a completed load-bearing
+steps on three of its recoveries. Motor-only corrections with a
+load-bearing step saved three of four selected P1a failures with the
+original target range and all four with wider leg targets. Frozen
+wider-range corrections saved three P1a misses with steps on 20
+reserved variations. Broader confirmation and friction calibration
+remain open.
+[Moving-handoff benchmark](physical_actors/actors/humanoid/README.md#moving-handoff-development-panel)
+[Motor-driven stepping witness](physical_actors/actors/humanoid/README.md#motor-driven-stepping-witness)
+
 Extend the existing kick grid and fall handoff. Include quiet controls,
 low-speed off-balance starts, single support, moving action poses, and
 air-to-ground starts at several takeover times. Screen joint limits and

@@ -1,0 +1,249 @@
+"""Compare standing and PD baselines on a development panel of moving handoffs."""
+
+import argparse
+from collections import Counter
+from itertools import product
+import json
+from math import ceil, cos, isfinite, radians
+from pathlib import Path
+
+import numpy as np
+
+from physical_actors.checkpoints import file_sha256, load_checkpoint
+from physical_actors.eval.fall import COMPARISON_MODE, CONTROLLERS, DIRECTIONS, _phase, fall_steps
+from physical_actors.eval.outcomes import finish_replay
+from physical_actors.eval.standing import standing_actor, standing_session
+from physical_actors.refs.walking import load_walking_reset_bank
+from physical_actors.tasks.fall import CONTACT_THRESHOLD_N
+from physical_actors.tasks.standing import RECOVERY_SPEED_MPS, RECOVERY_TILT_DEG, RECOVERY_WINDOW_S
+from physical_actors.tasks.step_stop import CLEARANCE_M, CLEAR_S, LOAD_BW, LOAD_S, TRAVEL_M
+
+
+SOFT_LEG_GAIN = 0.5
+MODES = (*CONTROLLERS, f"neutral_pd_leg_gain_{SOFT_LEG_GAIN}", COMPARISON_MODE)
+SEED = 4_510_000
+SUPPORT_BW = 0.1
+
+
+def development_cases():
+    """Use previously inspected Walking frames and reserve new sources for confirmation."""
+    for ticks in (2, 8, 16):
+        cases = []
+
+        def add(family, frame, lift, direction, speed):
+            cases.append(dict(family=family, frame=frame, lift_m=lift, kick_direction=direction,
+                              kick_world_delta_v_mps=[speed * v for v in DIRECTIONS[direction]],
+                              passive_steps=ticks))
+
+        if ticks == 8:
+            add("quiet", None, 0, "forward", 0)
+        for direction, speed in product(DIRECTIONS, (0.25, 0.55)):
+            add("off_balance", None, 0, direction, speed)
+        for frame, direction in product((9, 20), ("forward", "left", "backward", "right")):
+            add("action_pose", frame, 0, direction, 0.35)
+        for frame, direction in ((9, "forward"), (20, "left")):
+            add("air_to_ground", frame, 0.10, direction, 0.35)
+        yield cases
+
+
+def load_bearing_steps(positions, clearance, loads_bw, contact, first_active, dt):
+    """Count relocated feet that swung with opposite support and then carried load."""
+    clear_ticks = ceil(CLEAR_S / dt)
+    load_ticks = ceil(LOAD_S / dt)
+    events = []
+    for foot in range(2):
+        supported_clear = ((clearance[:, foot] > CLEARANCE_M) & (loads_bw[:, 1 - foot] >= SUPPORT_BW))
+        loaded = loads_bw[:, foot] >= LOAD_BW
+        edges = np.flatnonzero(np.diff(np.r_[False, ~contact[:, foot], False]))
+        for start, touchdown in edges.reshape(-1, 2):
+            active_start = max(start, first_active)
+            if touchdown - active_start < clear_ticks or touchdown == len(contact):
+                continue
+            clear_edges = np.flatnonzero(np.diff(np.r_[False, supported_clear[active_start:touchdown], False]))
+            if not (np.diff(clear_edges)[::2] >= clear_ticks).any():
+                continue
+            # Samples are taken after a physics tick, so the prior sample gives the swing origin.
+            origin = positions[max(0, active_start - 1), foot]
+            travel = np.linalg.norm(positions[touchdown, foot] - origin)
+            if travel < TRAVEL_M:
+                continue
+            end = min(len(contact), touchdown + load_ticks + clear_ticks)
+            for landing in range(touchdown, end - load_ticks + 1):
+                if not contact[touchdown:landing + load_ticks, foot].all():
+                    break
+                if loaded[landing:landing + load_ticks].all():
+                    events.append((touchdown, foot, landing, float(travel)))
+                    break
+    return [dict(foot=foot, touchdown_s=(touchdown - first_active + 1) * dt,
+                 load_start_s=(landing - first_active + 1) * dt, travel_m=travel)
+            for touchdown, foot, landing, travel in sorted(events)]
+
+
+def score_motion(samples, loads, root_speed, passive_steps, dt, feet, nonfeet):
+    positions, clearance, loads_bw, tilt_up, saturation = samples
+    foot_support = loads_bw.sum(axis=1) >= SUPPORT_BW
+    nonfoot_contact = (loads[:, nonfeet] > CONTACT_THRESHOLD_N).any(axis=1)
+    quiet = ((root_speed < RECOVERY_SPEED_MPS) & (tilt_up > cos(radians(RECOVERY_TILT_DEG)))
+             & foot_support & ~nonfoot_contact)
+    tail = ceil(RECOVERY_WINDOW_S / dt)
+    active_quiet = quiet[passive_steps:]
+    recovered = bool(active_quiet[-tail:].all())
+    if recovered:
+        outcome = "recovered_after_nonfoot_contact" if nonfoot_contact.any() else "foot_only_recovery"
+    elif (nonfoot_contact.any() and (root_speed[-tail:] < RECOVERY_SPEED_MPS).all()
+          and (foot_support | nonfoot_contact)[-tail:].all()):
+        outcome = "settled_landing"
+    else:
+        outcome = "timeout"
+    moves = np.linalg.norm(np.diff(positions[passive_steps - 1:], axis=0), axis=-1)
+    loaded = loads_bw >= LOAD_BW
+    planted = (loaded[passive_steps - 1:-1] & loaded[passive_steps:]
+               & (clearance[passive_steps - 1:-1] <= CLEARANCE_M) & (clearance[passive_steps:] <= CLEARANCE_M))
+    recovery_time = None
+    if recovered:
+        interruptions = np.flatnonzero(~active_quiet)
+        recovery_time = ((int(interruptions[-1]) + 1 if interruptions.size else 0) + tail) * dt
+    return dict(outcome=outcome, recovery_time_s=recovery_time,
+                load_bearing_steps=load_bearing_steps(
+                    positions, clearance, loads_bw, loads[:, feet] > CONTACT_THRESHOLD_N, passive_steps, dt),
+                planted_foot_center_travel_m=(moves * planted).sum(axis=0).tolist(),
+                torque_saturation_fraction=float(saturation[passive_steps:].mean()),
+                final_window_peak_root_speed_mps=float(root_speed[-tail:].max()))
+
+
+def evaluate(checkpoint, comparison, reference, *, backend, seconds):
+    if not isfinite(seconds) or seconds < RECOVERY_WINDOW_S:
+        raise ValueError("the active horizon must contain the full recovery window")
+    import genesis as gs
+    import torch
+
+    from physical_actors.envs.fall import fall_position_targets, screened_poses
+
+    checkpoint, comparison = load_checkpoint(checkpoint), load_checkpoint(comparison)
+    bank = load_walking_reset_bank(reference)
+    cases = []
+    for batch in development_cases():
+        count = len(batch)
+        passive_steps = batch[0]["passive_steps"]
+        trials = [(SEED + i % count, 0.) for i in range(count * len(MODES))]
+        with standing_session(trials, checkpoint=checkpoint, ankle_feedback=False, episode_seconds=seconds,
+                              backend=backend, scenario="nominal", batch_dofs_info=True) as (
+                                  env, policy, _, versions, _):
+            if env.contract["solver_substeps"] != 1 or env.cfg.forward_commands:
+                raise ValueError("moving handoffs require a standing policy and one solver substep")
+            other_policy = standing_actor(env, comparison, versions, scenario_override=True)
+            dt = env.cfg.physics_dt
+            steps = ceil(seconds / dt)
+            frames, available = screened_poses(bank, env)
+            by_frame = dict(zip(frames, available, strict=True))
+            by_frame[None] = env.reset_qpos
+            missing = {c["frame"] for c in batch} - by_frame.keys()
+            if missing:
+                raise ValueError(f"Walking bank lacks screened frames: {sorted(missing)}")
+            poses = torch.stack([by_frame[c["frame"]] for c in batch])
+            poses[:, 2] += poses.new_tensor([c["lift_m"] for c in batch])
+            kicks = poses.new_tensor([c["kick_world_delta_v_mps"] for c in batch])
+            shape = (passive_steps + steps, env.num_envs)
+            positions = poses.new_empty((*shape, 2, 2))
+            clearance = poses.new_empty((*shape, 2))
+            loads_bw = torch.empty_like(clearance)
+            tilt_up = poses.new_empty(shape)
+            saturation = torch.empty(shape, dtype=torch.float32, device=env.device)
+            unit = torch.ones_like(env.neutral)
+            lower = fall_position_targets(env, -unit, None)
+            upper = fall_position_targets(env, unit, None)
+            bound_hits, target_count, clipped_actions, action_count = torch.zeros(
+                (4, env.num_envs), dtype=torch.long, device=env.device)
+
+            def observe(tick, sample, torso, motor_force):
+                centers, lowest = env.foot_geometry()
+                positions[tick], clearance[tick] = centers[..., :2], lowest
+                loads_bw[tick] = sample[:, env.feet, 2].clamp_min(0) / env.weight_n
+                tilt_up[tick] = 1 - 2 * torso[:, 1:3].square().sum(dim=1)
+                saturation[tick] = (motor_force.abs() >= 0.95 * env.realized_caps).float().mean(dim=1)
+
+            def observe_targets(group, targets, raw_actions):
+                at_bound = ((targets - lower).abs() <= 1e-6) | ((targets - upper).abs() <= 1e-6)
+                bound_hits[group] += at_bound.sum(dim=1)
+                target_count[group] += env.num_actions
+                if raw_actions is not None:
+                    clipped_actions[group] += (raw_actions.abs() > 1).sum(dim=1)
+                    action_count[group] += env.num_actions
+
+            with torch.inference_mode():
+                loads, velocities, _, invalid, fault, qpos, qvel, error, _, _ = finish_replay(fall_steps(
+                    env, policy, poses, kicks, passive_steps, steps, leg_gain_scales=(SOFT_LEG_GAIN,),
+                    comparison_policy=other_policy, observe_motion=observe, observe_targets=observe_targets))
+            motion = tuple(tensor.cpu().numpy() for tensor in (positions, clearance, loads_bw, tilt_up, saturation))
+            bound_hits, target_count = bound_hits.tolist(), target_count.tolist()
+            clipped_actions, action_count = clipped_actions.tolist(), action_count.tolist()
+            names = env.contract["links"]
+            root_speed = np.linalg.norm(velocities[1:, :, 0], axis=2)
+            for i, case in enumerate(batch):
+                handoff_load = motion[2][passive_steps - 1, i]
+                support = (int((handoff_load >= SUPPORT_BW).sum()) if np.isfinite(handoff_load).all()
+                           else None)
+                case.update(reset_qpos=poses[i].tolist(), handoff_qpos=qpos[i], handoff_dof_velocity=qvel[i],
+                            handoff_foot_load_bw=handoff_load.tolist() if support is not None else None,
+                            handoff_loaded_feet=support,
+                            max_paired_qpos_error=error[i][0], max_paired_dof_velocity_error=error[i][1],
+                            controllers={})
+                for j, mode in enumerate(MODES):
+                    col = j * count + i
+                    trace = [a[:, col] for a in motion]
+                    if fault[col] or not all(np.isfinite(a).all() for a in (*trace, loads[:, col], root_speed[:, col])):
+                        case["controllers"][mode] = {"outcome": "simulator_fault"}
+                    elif invalid[col]:
+                        case["controllers"][mode] = {"outcome": "invalid_action"}
+                    else:
+                        result = score_motion(trace, loads[:, col], root_speed[:, col], passive_steps, dt,
+                                              env.feet, env.nonfeet)
+                        result["target_bound_hit_fraction"] = (
+                            bound_hits[col] / target_count[col] if target_count[col] else None)
+                        result["action_clip_fraction"] = (
+                            clipped_actions[col] / action_count[col] if action_count[col] else None)
+                        for step in result["load_bearing_steps"]:
+                            step["foot"] = names[env.feet[step["foot"]]]
+                        result["post_handoff_loads"] = _phase(
+                            loads[passive_steps:, col], velocities[passive_steps:-1, col, 0], names, env.nonfeet, dt,
+                            calibrated=False, impact_metrics=())
+                        case["controllers"][mode] = result
+            cases.extend(batch)
+            print(f"{passive_steps} passive ticks: {count} handoffs per controller", flush=True)
+            metadata = dict(backend=gs.backend.name, device=str(env.device), versions=versions,
+                            physics_dt_s=dt, control_dt_s=env.dt, post_handoff_seconds=steps * dt,
+                            rig_sha256=env.contract["mjcf_sha256"], joints=[j["name"] for j in env.contract["joints"]],
+                            feet=[names[f] for f in env.feet])
+    outcomes = {family: {mode: dict(Counter(c["controllers"][mode]["outcome"] for c in cases
+                                            if c["family"] == family))
+                         for mode in MODES}
+                for family in dict.fromkeys(c["family"] for c in cases)}
+    return dict(panel="moving_handoff_development_v2", seed=SEED, requested_backend=backend,
+                reference=str(reference), soft_leg_gain=SOFT_LEG_GAIN,
+                criteria=dict(recovery_window_s=RECOVERY_WINDOW_S, recovery_speed_mps=RECOVERY_SPEED_MPS,
+                              recovery_tilt_deg=RECOVERY_TILT_DEG, support_bw=SUPPORT_BW,
+                              nonfoot_contact_n=CONTACT_THRESHOLD_N, step_clearance_m=CLEARANCE_M,
+                              step_clear_s=CLEAR_S, step_travel_m=TRAVEL_M, step_load_bw=LOAD_BW, step_load_s=LOAD_S),
+                checkpoints={name: dict(path=str(loaded.path.resolve()), sha256=file_sha256(loaded.path),
+                                        iteration=loaded.state["iter"])
+                             for name, loaded in zip(("policy", COMPARISON_MODE), (checkpoint, comparison), strict=True)},
+                outcomes_by_family=outcomes, cases=cases, **metadata)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("checkpoint", "comparison", "reference", "output"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--seconds", type=float, default=4.0)
+    args = parser.parse_args()
+    if args.output.exists():
+        parser.error(f"output already exists: {args.output}")
+    report = evaluate(args.checkpoint, args.comparison, args.reference, backend=args.backend, seconds=args.seconds)
+    with args.output.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+
+
+if __name__ == "__main__":
+    main()

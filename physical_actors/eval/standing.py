@@ -282,45 +282,57 @@ def _rollout(env, policy, trials, **options):
         return finish_replay(rollout_steps(env, policy, trials, **options))
 
 
+def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_policy=False):
+    """Load a frozen standing actor against an existing evaluation scene."""
+    from rsl_rl.models import MLPModel
+
+    from physical_actors.actors.cue_residual import CUE_RESIDUAL_ACTOR, CueResidualActor, cue_command_start
+
+    recorded = deepcopy(checkpoint.contract)
+    identity = checkpoint.state["identity"]
+    if any(identity["versions"][name] != versions[name] for name in ("genesis-world", "rsl-rl-lib")):
+        raise ValueError("checkpoint Genesis or RSL-RL version differs from evaluation")
+    if allow_fall_policy:
+        recorded.pop("fall_protection", None)
+    if recorded["task"].get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & recorded["task"].keys():
+        recorded["task"].update(LEGACY_SETTLING_RAMP)
+    check_contract(env.contract, recorded, scenario_override=scenario_override)
+    model_cfg = dict(identity["ppo"]["actor"])
+    groups = identity["ppo"]["obs_groups"]
+    actor_type = model_cfg.pop("class_name")
+    if (groups["actor"] != ["actor"] or actor_type not in ("MLPModel", CUE_RESIDUAL_ACTOR)
+            or model_cfg["distribution_cfg"]["class_name"] != "GaussianDistribution"
+            or model_cfg.get("network_cfg") is not None):
+        raise ValueError("expected the nominal standing MLP with proprioceptive actor observations")
+    actor_class = MLPModel
+    if actor_type == CUE_RESIDUAL_ACTOR:
+        if not env.cfg.step_and_stop or model_cfg.get("command_start") != cue_command_start(recorded):
+            raise ValueError("cue-residual actor does not match the recorded step-and-stop observation layout")
+        actor_class = CueResidualActor
+    policy = actor_class(env.get_observations(), groups, "actor", env.num_actions, **model_cfg)
+    policy.load_state_dict(checkpoint.state["actor_state_dict"], strict=True)
+    return policy.to(env.device).eval()
+
+
 @contextmanager
 def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, backend, scenario, viewer_options=None,
                      start_stage=None, observation_noise_trial=None, allow_fall_policy=False,
                      batch_dofs_info=False, training_settings=False):
     """Open the same policy and simulator for live playback and batched evaluation."""
     import genesis as gs
-    from rsl_rl.models import MLPModel
-
-    from physical_actors.actors.cue_residual import CUE_RESIDUAL_ACTOR, CueResidualActor, cue_command_start
     from physical_actors.envs.standing import StandingEnv
 
     versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
     cfg = StandingConfig()
     if checkpoint is not None:
         loaded = checkpoint if isinstance(checkpoint, Checkpoint) else load_checkpoint(checkpoint)
-        checkpoint, state = loaded.path, loaded.state
-        recorded = deepcopy(loaded.contract)
-        identity = state["identity"]
-        if any(identity["versions"][name] != versions[name] for name in ("genesis-world", "rsl-rl-lib")):
-            raise ValueError("checkpoint Genesis or RSL-RL version differs from evaluation")
-        if allow_fall_policy:
-            recorded.pop("fall_protection", None)
-        if recorded["task"].get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & recorded["task"].keys():
-            recorded["task"].update(LEGACY_SETTLING_RAMP)
-        cfg = StandingConfig(**{key: value for key, value in recorded["task"].items() if key != "push_schedule"})
-        if training_settings and "push_schedule" in recorded["task"]:
-            cfg = replace(cfg, push_schedule=PushSchedule(**recorded["task"]["push_schedule"]))
-        model_cfg = dict(identity["ppo"]["actor"])
-        groups = identity["ppo"]["obs_groups"]
-        actor_type = model_cfg.pop("class_name")
-        if (groups["actor"] != ["actor"] or actor_type not in ("MLPModel", CUE_RESIDUAL_ACTOR)
-                or model_cfg["distribution_cfg"]["class_name"] != "GaussianDistribution"
-                or model_cfg.get("network_cfg") is not None):
-            raise ValueError("expected the nominal standing MLP with proprioceptive actor observations")
-        actor_class = MLPModel
-        if actor_type == CUE_RESIDUAL_ACTOR:
-            if not cfg.step_and_stop or model_cfg.get("command_start") != cue_command_start(recorded):
-                raise ValueError("cue-residual actor does not match the recorded step-and-stop observation layout")
-            actor_class = CueResidualActor
+        task = dict(loaded.contract["task"])
+        if task.get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & task.keys():
+            task.update(LEGACY_SETTLING_RAMP)
+        push_schedule = task.pop("push_schedule", None)
+        cfg = StandingConfig(**task)
+        if training_settings and push_schedule is not None:
+            cfg = replace(cfg, push_schedule=PushSchedule(**push_schedule))
     if scenario != "recorded":
         varied = scenario in ("varied", "varied-clean", "varied-kick")
         randomized = scenario == "varied"
@@ -347,15 +359,13 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
         policy = None
         policy_name = "zero_action"
         if checkpoint is not None:
-            check_contract(env.contract, recorded, scenario_override=scenario != "recorded")
-            policy = actor_class(env.get_observations(), groups, "actor", env.num_actions, **model_cfg)
-            policy.load_state_dict(state["actor_state_dict"], strict=True)
-            policy = policy.to(env.device).eval()
-            policy_name = str(checkpoint.resolve())
+            policy = standing_actor(env, loaded, versions, scenario_override=scenario != "recorded",
+                                    allow_fall_policy=allow_fall_policy)
+            policy_name = str(loaded.path.resolve())
         elif ankle_feedback:
             policy = _ankle_feedback(env)
             policy_name = "ankle_feedback"
-        yield env, policy, policy_name, versions, state["iter"] if checkpoint is not None else None
+        yield env, policy, policy_name, versions, loaded.state["iter"] if checkpoint is not None else None
     finally:
         gs.destroy()
 

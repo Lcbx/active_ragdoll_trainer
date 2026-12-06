@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from physical_actors.eval.fall import CONTROLLERS, _impact_sequence, _phase, _pilot_gate
+from physical_actors.eval.fall import CONTROLLERS, _impact_sequence, _paired_state_errors, _phase, _pilot_gate
 from physical_actors.tasks.fall import EVALUATION_SPLITS, PILOT_SPLITS, chest_descent_cost, peak_penalty_terms, reward_weights
 
 
@@ -25,6 +25,14 @@ def test_fall_phase_reports_pre_contact_velocity_and_complete_load_windows():
                           calibrated=False, impact_metrics=[1, 2])
     assert uncalibrated["first_nonfoot_contact_s"] is None
     assert "integrated_floor_load_ns" not in uncalibrated
+
+
+def test_handoff_pairing_errors_are_per_case_and_require_two_finite_states():
+    torch = pytest.importorskip("torch")
+    qpos = torch.tensor([[0.], [float("nan")], [3.], [1.], [1.], [3.], [-1.], [float("nan")], [3.]])
+    velocity = qpos * 0.5
+    finite = qpos.isfinite().all(dim=1)
+    assert _paired_state_errors(qpos, velocity, finite, 3) == [(2, 1), (None, None), (0, 0)]
 
 
 def test_impact_sequence_excludes_foot_hits_and_simultaneous_arm_load():

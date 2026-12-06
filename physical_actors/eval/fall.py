@@ -22,6 +22,7 @@ from physical_actors.tasks.fall import (
 
 
 CONTROLLERS = ("passive", "neutral_pd", "policy")
+COMPARISON_MODE = "comparison_policy"
 LATERAL_LEG_MODE = "neutral_pd_lateral_leg_gain"
 LATERAL_MIN_MPS = 0.5
 LATERAL_TO_FORWARD_RATIO = 1.2
@@ -29,7 +30,23 @@ LATERAL_TO_FORWARD_RATIO = 1.2
 DIRECTIONS = {"forward": (0, 1, 0), "backward": (0, -1, 0), "left": (-1, 0, 0), "right": (1, 0, 0)}
 
 
-def _handoff(env, ids, count, driven_ids):
+def _paired_state_errors(qpos, velocity, finite, count):
+    """Return each case's maximum pairwise state differences when verifiable."""
+    import torch
+
+    by_mode = finite.reshape(-1, count)
+    verified = (by_mode.sum(dim=0) >= 2).tolist()
+    errors = []
+    for state in (qpos, velocity):
+        state = state.reshape(*by_mode.shape, -1)
+        mask = by_mode[..., None]
+        spread = torch.where(mask, state, -torch.inf).amax(dim=0) - torch.where(mask, state, torch.inf).amin(dim=0)
+        errors.append(spread.amax(dim=1).tolist())
+    return [tuple(values) if valid else (None, None)
+            for valid, values in zip(verified, zip(*errors, strict=True), strict=True)]
+
+
+def _handoff(env, count, driven_ids):
     """Check finite controller pairs and enable motors on the healthy active rows."""
     import torch
 
@@ -38,16 +55,11 @@ def _handoff(env, ids, count, driven_ids):
     qpos = env.robot.get_qpos().clone()
     velocity = env.robot.get_dofs_velocity().clone()
     finite = qpos.isfinite().all(dim=1) & velocity.isfinite().all(dim=1)
-    by_mode = finite.reshape(-1, count)
-    paired_error = [None, None]
-    if (by_mode.sum(dim=0) > 1).any():
-        # Use the passive reference when finite, or the first finite controller for that case.
-        reference = ids.reshape_as(by_mode).gather(0, by_mode.long().argmax(dim=0, keepdim=True))
-        for i, state in enumerate((qpos, velocity)):
-            delta = state.reshape(*by_mode.shape, -1) - state[reference]
-            paired_error[i] = float(torch.where(by_mode[..., None], delta.abs(), 0).max())
-        if max(paired_error) > 1e-5:
-            raise RuntimeError(f"passive handoff states diverged across controllers: {paired_error}")
+    paired_error = _paired_state_errors(qpos, velocity, finite, count)
+    for case, (pos_error, velocity_error) in enumerate(paired_error):
+        if pos_error is not None and max(pos_error, velocity_error) > 1e-5:
+            raise RuntimeError(f"passive handoff states diverged across controllers in case {case}: "
+                               f"{pos_error}, {velocity_error}")
     driven = driven_ids[finite[driven_ids]]
     if len(driven):
         enable_motors(env, driven)
@@ -91,8 +103,13 @@ def reset_fall(env, poses, kicks, modes):
 
 
 def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_residual_rad=None, leg_gain_scales=(),
-               lateral_leg_gain=None, controller=None):
-    """Advance paired trials or a single controller prepared by reset_fall."""
+               lateral_leg_gain=None, controller=None, comparison_policy=None, observe_motion=None,
+               observe_targets=None, return_trace=False, adjust_policy_targets=None):
+    """Advance paired trials or a pre-reset controller group, with optional raw trace output.
+
+    The diagnostic target callback receives active row IDs and joint targets in
+    radians. It leaves the actor's previous-action observation unchanged.
+    """
     import torch
     from genesis.utils.geom import inv_quat, transform_by_quat
 
@@ -101,13 +118,18 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
     count = len(poses)
     scaled_modes = {f"neutral_pd_leg_gain_{scale}": scale for scale in leg_gain_scales}
     modes = (*CONTROLLERS, *scaled_modes, *((LATERAL_LEG_MODE,) if lateral_leg_gain is not None else ()))
+    if comparison_policy is not None:
+        modes += (COMPARISON_MODE,)
     if controller is not None:
         if controller not in modes:
             raise ValueError(f"unknown fall controller: {controller}")
         modes = (controller,)
+    live = controller is not None and not return_trace
     ids = torch.arange(env.num_envs, device=env.device)
     groups = dict(zip(modes, ids.reshape(len(modes), count), strict=True))
     passive_ids, neutral_ids, policy_ids = (groups.get(name, ids[:0]) for name in CONTROLLERS)
+    comparison_ids = groups.get(COMPARISON_MODE, ids[:0])
+    policy_groups = ((policy, policy_ids, neutral_residual_rad), (comparison_policy, comparison_ids, None))
     driven_ids = ids[len(passive_ids):]
     lateral_ids = groups.get(LATERAL_LEG_MODE, ids[:0])
     soft_legs = [(groups[name], scale) for name, scale in scaled_modes.items() if name in groups]
@@ -138,11 +160,12 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
 
     for tick in range(passive_steps + steps):
         if tick == passive_steps:
-            qpos, velocity, paired_error, handoff_fault = _handoff(env, ids, count, driven_ids)
-            if controller is not None and handoff_fault.any():
+            qpos, velocity, paired_error, handoff_fault = _handoff(env, count, driven_ids)
+            if live and handoff_fault.any():
                 return {"outcome": "simulation_fault"}
             neutral_ids = neutral_ids[~handoff_fault[neutral_ids]]
-            policy_ids = policy_ids[~handoff_fault[policy_ids]]
+            policy_groups = [(actor, group[~handoff_fault[group]], residual)
+                             for actor, group, residual in policy_groups if len(group)]
             soft_leg_ids = []
             for group, scale in soft_legs:
                 group = group[~handoff_fault[group]]
@@ -165,18 +188,27 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
             neutral_ids = torch.cat((neutral_ids, *soft_leg_ids, lateral_ids))
 
         if tick >= passive_steps and (tick - passive_steps) % env.cfg.decimation == 0:
-            if len(policy_ids):
+            if any(len(group) for _, group, _ in policy_groups):
                 samples = min(tick, env.cfg.decimation) if tick == passive_steps else env.cfg.decimation
                 obs = env._observations(forces / samples, contact)
-                actions = policy(obs[policy_ids])
-                finite = actions.isfinite().all(dim=1)
-                invalid_action[policy_ids] |= ~finite
-                actions = torch.where(finite[:, None], actions.clamp(-1, 1), 0)
-                targets = fall_position_targets(env, actions, neutral_residual_rad)
-                env.robot.control_dofs_position(targets, env.dofs, envs_idx=policy_ids)
-                env.previous_action[policy_ids] = actions
+                for actor, group, residual in policy_groups:
+                    if len(group):
+                        raw_actions = actor(obs[group])
+                        finite = raw_actions.isfinite().all(dim=1)
+                        invalid_action[group] |= ~finite
+                        actions = torch.where(finite[:, None], raw_actions.clamp(-1, 1), 0)
+                        targets = fall_position_targets(env, actions, residual)
+                        if adjust_policy_targets is not None:
+                            targets = adjust_policy_targets(group, targets)
+                        if observe_targets is not None:
+                            observe_targets(group, targets, raw_actions)
+                        env.robot.control_dofs_position(targets, env.dofs, envs_idx=group)
+                        env.previous_action[group] = actions
             if tick == passive_steps and len(neutral_ids):
-                env.robot.control_dofs_position(env.neutral.expand(len(neutral_ids), -1), env.dofs, envs_idx=neutral_ids)
+                targets = env.neutral.expand(len(neutral_ids), -1)
+                if observe_targets is not None:
+                    observe_targets(neutral_ids, targets, None)
+                env.robot.control_dofs_position(targets, env.dofs, envs_idx=neutral_ids)
             forces.zero_()
             contact.zero_()
 
@@ -197,9 +229,11 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
         upright = (1 - 2 * torso_quat[:, 1:3].square().sum(dim=1)) > 0.996
         supported[tick] = upright & (sample[:, env.feet, 2] > env.cfg.contact_threshold_n).any(dim=1)
         motor_force = env.robot.get_dofs_control_force(env.dofs)
+        if observe_motion is not None:
+            observe_motion(tick, sample, torso_quat, motor_force)
         checked = ids if tick < passive_steps else passive_ids
         passive_motor_peak[checked] = torch.maximum(passive_motor_peak[checked], motor_force[checked].abs().amax(dim=1))
-        if controller is not None:
+        if live:
             if not (sample.isfinite().all() & env.robot.get_qpos().isfinite().all()
                     & env.robot.get_dofs_velocity().isfinite().all()):
                 return {"outcome": "simulation_fault"}
@@ -211,7 +245,7 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
     if (passive_motor_peak[~handoff_fault] != 0).any():
         raise RuntimeError("motor torque was present during passive simulation")
     fault = handoff_fault | ~(env.robot.get_qpos().isfinite().all(dim=1) & env.robot.get_dofs_velocity().isfinite().all(dim=1))
-    if controller is not None:
+    if live:
         landed = bool((loads[:, 0, env.nonfeet] > CONTACT_THRESHOLD_N).any())
         quiet_steps = ceil(SETTLED_WINDOW_S / env.cfg.physics_dt)
         quiet = bool(velocity_history[-quiet_steps:, 0, 0].norm(dim=1).max() < SETTLED_SPEED_MPS)
@@ -405,7 +439,7 @@ def evaluate(checkpoint, reference, *, backend, frames, strengths, passive_inter
                             kick_world_delta_v_mps=kicks[i].tolist(), passive_steps=passive_steps,
                             passive_seconds=passive_steps * dt, reset_qpos=poses[i].tolist(),
                             handoff_qpos=qpos[i], handoff_dof_velocity=qvel[i],
-                            max_paired_qpos_error=error[0], max_paired_dof_velocity_error=error[1], controllers={})
+                            max_paired_qpos_error=error[i][0], max_paired_dof_velocity_error=error[i][1], controllers={})
                 for j, mode in enumerate(modes):
                     col = j * len(conditions) + i
                     if fault[col] or not all(np.isfinite(a[:, col]).all() for a in (loads, velocities, head)):

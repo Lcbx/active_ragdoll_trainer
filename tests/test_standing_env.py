@@ -353,10 +353,12 @@ def test_zero_fall_residual_matches_neutral_pd(genesis_cpu):
 
 
 def test_single_actor_fall_replay_matches_batched_policy(genesis_cpu):
+    import numpy as np
     import torch
 
     from physical_actors.envs.standing import StandingEnv
     from physical_actors.eval.fall import _simulate, fall_steps, reset_fall
+    from physical_actors.eval.outcomes import finish_replay
     from physical_actors.view.scenarios import TrialPlayer
 
     paired = StandingEnv(StandingConfig(num_envs=3))
@@ -368,7 +370,7 @@ def test_single_actor_fall_replay_matches_batched_policy(genesis_cpu):
         return pose.new_full((len(obs), paired.num_actions), 0.1)
 
     with torch.inference_mode():
-        _, _, _, _, faults, handoff, *_ = _simulate(paired, policy, pose, kick, delay, horizon)
+        loads, _, _, _, faults, handoff, *_ = _simulate(paired, policy, pose, kick, delay, horizon)
         expected = paired.robot.get_qpos()[2:3].clone()
         assert not faults.any()
 
@@ -389,6 +391,19 @@ def test_single_actor_fall_replay_matches_batched_policy(genesis_cpu):
     player.restart()
     assert player.steps == 0 and not player.playing
     torch.testing.assert_close(single.robot.get_qpos(), pose, atol=0, rtol=0)
+
+    def adjust(group, targets):
+        torch.testing.assert_close(group, torch.arange(2, device=group.device))
+        return torch.stack((targets[0], paired.neutral))
+
+    traced = StandingEnv(StandingConfig(num_envs=2))
+    with torch.inference_mode():
+        reset_fall(traced, pose.repeat(2, 1), kick.repeat(2, 1), 1)
+        trace = finish_replay(fall_steps(
+            traced, policy, pose.repeat(2, 1), kick.repeat(2, 1), delay, horizon,
+            controller="policy", return_trace=True, adjust_policy_targets=adjust,
+        ))
+    np.testing.assert_array_equal(trace[0], loads[:, [2, 1]])
 
 
 def test_fall_leg_gain_ablation_scales_only_leg_motors_in_selected_slots(genesis_cpu):
@@ -417,7 +432,7 @@ def test_fall_leg_gain_ablation_scales_only_leg_motors_in_selected_slots(genesis
                 env, zero, env.reset_qpos[None], env.neutral.new_tensor([kick]),
                 passive_steps, steps=20, leg_gain_scales=(0, 0.5), lateral_leg_gain=0.5,
             )
-        assert pairing == [0, 0]
+        assert pairing == [(0, 0)]
         assert applied == [lateral_scale]
         assert not (invalid | faults).any()
         for get_gain, nominal in ((env.robot.get_dofs_kp, env.kp), (env.robot.get_dofs_kv, env.kd)):

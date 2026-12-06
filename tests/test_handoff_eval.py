@@ -1,0 +1,77 @@
+import numpy as np
+import pytest
+
+from physical_actors.eval.handoff import development_cases, load_bearing_steps, score_motion
+
+
+def test_handoff_step_requires_post_takeover_placement_and_sustained_load():
+    positions = np.zeros((40, 2, 2))
+    clearance = np.zeros((40, 2))
+    loads = np.full((40, 2), 0.5)
+    clearance[4:23, 0] = 0.025
+    loads[4:23, 0] = 0
+    loads[23:25, 0] = 0.05
+    positions[23:, 0, 1] = -0.15
+    contact = loads > 0
+
+    def steps(first_active=12):
+        return load_bearing_steps(positions, clearance, loads, contact, first_active, dt=0.01)
+
+    assert steps() == [{"foot": 0, "touchdown_s": pytest.approx(0.12),
+                        "load_start_s": pytest.approx(0.14), "travel_m": 0.15}]
+    assert not steps(first_active=24)
+    loads[30:, 0] = 0.05
+    assert not steps()
+
+
+@pytest.mark.parametrize("failure", ("passive_travel", "slide", "brief_support", "interrupted_support"))
+def test_handoff_rejects_nonqualifying_step(failure):
+    positions = np.zeros((45, 2, 2))
+    clearance = np.zeros((45, 2))
+    clearance[6:30, 0] = 0.025
+    loads = np.full((45, 2), 0.5)
+    loads[6:30, 0] = 0
+    loads[30:34, 0] = 0.01
+    positions[30:, 0, 0] = 0.15
+    if failure == "passive_travel":
+        positions[10:, 0, 0] = 0.15
+    elif failure == "slide":
+        positions[30:34, 0, 0] = 0
+    elif failure == "brief_support":
+        loads[12:30, 1] = 0
+        loads[20, 1] = 0.5
+    else:
+        loads[15:30:5, 1] = 0
+    assert not load_bearing_steps(positions, clearance, loads, loads > 0, first_active=12, dt=0.01)
+
+
+def test_handoff_recovery_requires_final_support_and_separates_earlier_nonfoot_contact():
+    n = 140
+    positions = np.zeros((n, 2, 2))
+    clearance = np.zeros((n, 2))
+    loads_bw = np.full((n, 2), 0.5)
+    tilt_up = np.ones(n)
+    speed = np.zeros(n)
+    energy = np.zeros(n)
+    loads = np.zeros((n, 3))
+
+    def score():
+        return score_motion((positions, clearance, loads_bw, tilt_up, energy), loads, speed, 8, 0.01, [0, 1], [2])
+
+    assert score()["outcome"] == "foot_only_recovery"
+    assert score()["recovery_time_s"] == 1
+    loads[10, 2] = 50
+    assert score()["outcome"] == "recovered_after_nonfoot_contact"
+    assert score()["recovery_time_s"] == pytest.approx(1.03)
+    loads_bw[-1] = 0
+    assert score()["outcome"] == "timeout"
+    loads[-1, 2] = 50
+    assert score()["outcome"] == "settled_landing"
+
+
+def test_development_panel_includes_multiple_takeover_times_and_quiet_control():
+    batches = list(development_cases())
+    assert [{case["passive_steps"] for case in batch} for batch in batches] == [{2}, {8}, {16}]
+    cases = [case for batch in batches for case in batch]
+    assert {case["family"] for case in cases} == {"quiet", "off_balance", "action_pose", "air_to_ground"}
+    assert sum(case["family"] == "quiet" for case in cases) == 1

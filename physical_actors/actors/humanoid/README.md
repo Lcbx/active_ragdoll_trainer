@@ -4725,3 +4725,112 @@ replay panel. All trials ran without simulator faults or invalid
 actions. The reports and matched states are in
 `build/p4b-crouch-probe/imitation-extended-handoffs-early-v1`
 and `build/p4b-crouch-probe/imitation-extended-handoffs-v1`.
+
+## Moving-handoff development panel
+
+The evaluator compares frozen P1a, clean-start P1b, passive,
+neutral PD, and neutral PD with half leg gains. It generates 55
+handoffs including a quiet control, kicks of 0.25 and 0.55 m/s, and
+screened Walking frames with a 0.35 m/s kick, either floor-aligned or
+lifted by 0.10 m. Takeover follows 2, 8, or 16 passive physics ticks.
+The report records the full pose and DOF velocity at takeover and checks
+that enabling position control preserves both. Pairing errors are recorded
+per case and are null when fewer than two controller states are finite.
+Two action-pose starts had exactly one foot carrying at least 10% of body
+weight at takeover.
+
+```powershell
+New-Item -ItemType Directory -Force build/moving-handoff | Out-Null
+python -m physical_actors.eval.handoff --backend cpu --checkpoint build/p1a/seed-0/model_149.pt --comparison build/p1b-from-scratch/curriculum/model_99.pt --reference build/walking-reference/walking.npz --output build/moving-handoff/replay.json
+```
+
+In the updated CPU run, all paired states matched exactly and there were
+no simulator faults or invalid actions. Both policies held the quiet
+control. The passive and fixed neutral controllers recorded zero
+recoveries from disturbed starts.
+
+| Baseline | Quiet | Off-balance | Action pose | Air-to-ground |
+|---|---:|---:|---:|---:|
+| P1a | 1/1 | 9/24 | 3/24 | 0/6 |
+| P1b | 1/1 | 8/24 | 3/24 | 2/6 |
+| Passive | 0/1 | 0/24 | 0/24 | 0/6 |
+| Neutral PD | 0/1 | 0/24 | 0/24 | 0/6 |
+| Half-leg-gain PD | 1/1 | 0/24 | 0/24 | 0/6 |
+
+P1a had a load-bearing step in three recoveries. P1b recovered six
+starts that P1a missed, with no qualifying step on those trials.
+A step requires at least 5/60 s of continuous clearance after takeover,
+with at least 10% of body weight on the opposite foot. Travel must reach
+0.12 m by first ground contact, measured from the later of liftoff and
+takeover. Touchdown and the start of 0.10 s of sustained load at 20%
+of body weight are recorded separately.
+
+The report measures position-target bounds and actor-output clipping per
+command, and torque saturation per physics tick. It also includes planted
+foot-center travel as a slip proxy and sampled peak loads. A settled
+landing requires low speed and support at the end of the trial.
+Protection requires a separate load assessment.
+
+The report is `build/moving-handoff/paired-development-v2.json`.
+This four-second panel reuses Walking frames from prior experiments.
+
+### Motor-driven stepping witness
+
+Search four P1a failures after eight passive physics ticks. The probe adds
+0.6 seconds of interpolated target offsets to P1a's motor commands for
+hips, knees, ankles, and chest pitch and roll. The parent sees its own
+previous action and resumes unmodified control after the correction.
+Pose and velocity at takeover match across controllers. Gains, torque
+caps, friction, and the mechanical joint limits stay fixed.
+
+The original target bounds and an expanded leg range get the same search
+budget. The expanded range permits up to 0.40 rad of knee flexion from
+neutral while preserving the original extension bound. The probe also
+expands hip pitch, hip roll and ankle targets. It evaluates 24 candidates
+per start and range for 16 rounds over three seconds, including the zero
+correction each round. The five highest-scoring sequences per range run
+for four seconds. The wider-range finalists also run with their targets
+clamped to the original bounds.
+
+```powershell
+python -m physical_actors.eval.handoff_witness --backend gpu --output build/moving-handoff/witness-search-v2.json
+python -m physical_actors.eval.handoff_witness --backend cpu --archive build/moving-handoff/witness-search-v2.json --output build/moving-handoff/witness-confirm-cpu-v2.json
+```
+
+| Start at eight passive ticks | P1a | Original range | Wider range | Wider sequence clamped to original |
+|---|---:|---:|---:|---:|
+| Forward kick, 0.55 m/s | 0/1 | 5/5 | 4/5 | 0/5 |
+| Backward kick, 0.25 m/s | 0/1 | 5/5 | 5/5 | 1/5 |
+| Left kick, 0.55 m/s | 0/1 | 0/5 | 5/5 | 0/5 |
+| Walking frame 20, left kick at 0.35 m/s | 0/1 | 5/5 | 5/5 | 1/5 |
+
+Counts require a load-bearing step and upright recovery. On the 0.55 m/s
+left kick, the five wider-range finalists each took one right-foot step.
+The footsteps traveled 0.55 to 0.67 m by touchdown, and the final supported
+hold finished 2.13 to 2.85 seconds after takeover. The corrections used
+the wider hip, knee and ankle targets with zero samples at 95% of the
+torque caps. The clamped replay isolates the combined range change for
+these sequences.
+
+The reserved panel freezes the first successful finalist per start and
+range before replay. It uses new kick speeds, 4 and 12 passive ticks, and
+Walking frames 19 and 21 from the same clip. Pose and velocity matched
+exactly between controllers within each CPU and GPU trial. The CPU
+replay also reproduced the original benchmark handoff states exactly.
+The GPU states differed from the CPU benchmark by at most 4.8e-7 in
+qpos and 2.4e-5 in DOF velocity.
+
+| Reserved panel controller | Upright recovery | Recovery with a step | P1a failures saved with a step |
+|---|---:|---:|---:|
+| Frozen P1a | 5/20 | 0/20 | 0/20 |
+| Original-range correction | 3/16 | 3/16 | 2/16 |
+| Wider-range correction | 8/20 | 5/20 | 3/20 |
+| Wider correction clamped to original | 4/20 | 1/20 | 0/20 |
+
+CPU and GPU agreed on the reserved recovery and step-save counts. The
+wider correction kept four of P1a's five recoveries. The original-range
+denominator excludes the four left-kick variations because the search
+found no qualifying original-range correction for their source.
+These timed corrections establish stepping feasibility on specific
+starts. The broader confirmation panel and friction calibration remain
+open.
