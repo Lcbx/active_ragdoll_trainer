@@ -52,7 +52,8 @@ def target_limits(env):
     return original, wide, legs + chest
 
 
-def roll(env, parent, cases, knots, bounds, motors, seconds):
+def roll(env, parent, cases, knots, bounds, motors, seconds, *, observe_sample=None, leg_gain=None,
+         source_tolerance=5e-5):
     width = knots.shape[1]
     poses = env.neutral.new_tensor([row["reset_qpos"] for row in cases]).repeat_interleave(width, 0)
     kicks = env.neutral.new_tensor([row["kick_world_delta_v_mps"] for row in cases]).repeat_interleave(width, 0)
@@ -97,11 +98,16 @@ def roll(env, parent, cases, knots, bounds, motors, seconds):
         loads_bw[tick] = sample[:, env.feet, 2].clamp_min(0) / env.weight_n
         tilt_up[tick] = 1 - 2 * torso[:, 1:3].square().sum(dim=1)
         saturation[tick] = (motor_force.abs() >= 0.95 * env.realized_caps).float().mean(dim=1)
+        if observe_sample is not None:
+            observe_sample(tick, sample)
 
     reset_fall(env, poses, kicks, 1)
+    modes = {"controller": "policy"} if leg_gain is None else {
+        "controller": f"neutral_pd_leg_gain_{leg_gain}", "leg_gain_scales": (leg_gain,),
+    }
     samples = finish_replay(fall_steps(
-        env, parent, poses, kicks, passive, steps, controller="policy", observe_motion=observe,
-        return_trace=True, adjust_policy_targets=targets,
+        env, parent, poses, kicks, passive, steps, observe_motion=observe, return_trace=True,
+        adjust_policy_targets=targets, **modes,
     ))
     loads, velocities, _, invalid, fault, qpos, qvel, _, _, _ = samples
     if invalid.any() or fault.any():
@@ -116,7 +122,7 @@ def roll(env, parent, cases, knots, bounds, motors, seconds):
         for i, (state, key) in enumerate(((qpos, "handoff_qpos"), (qvel, "handoff_dof_velocity"))):
             expected = np.repeat([row[key] for row in cases], width, axis=0)
             source_errors[:, i] = np.abs(state - expected).reshape(len(cases), width, -1).max(axis=(1, 2))
-        if source_errors.max() > 5e-5:
+        if source_errors.max() > source_tolerance:
             raise RuntimeError(f"recorded handoff state changed: {source_errors.max(axis=0)}")
     motion = [x.cpu().numpy() for x in (positions, clearance, loads_bw, tilt_up, saturation)]
     speeds = np.linalg.norm(velocities[1:, :, 0], axis=2)

@@ -65,10 +65,20 @@ steps on three of its recoveries. Motor-only corrections with a
 load-bearing step saved three of four selected P1a failures with the
 original target range and all four with wider leg targets. Frozen
 wider-range corrections saved three P1a misses with steps on 20
-reserved variations. Broader confirmation and friction calibration
-remain open.
+reserved variations. Loaded sliding calibration matched coefficients
+of 0.6, 1.0, and 1.25. On both CPU and GPU the wider-range corrections
+recovered on 13 of 24 starts at 1.0 and 9 at 1.25, with more slip per
+loaded foot-second at 1.25. Keep the native 1.0 floor for the first
+recovery pilot and retain 0.6 and 1.25 as robustness checks.
+The frozen motor-action test panel adds 24 starts from turns, reaches,
+and transitions through single support, generated independently of the
+Walking reference. P1a and P1b recovered on 20 and 22 starts. The
+difference came from two single-support transitions. Neither recorded a
+load-bearing recovery step on this panel. Reserve it for final evaluation.
 [Moving-handoff benchmark](physical_actors/actors/humanoid/README.md#moving-handoff-development-panel)
 [Motor-driven stepping witness](physical_actors/actors/humanoid/README.md#motor-driven-stepping-witness)
+[Moving-handoff friction sweep](physical_actors/actors/humanoid/README.md#moving-handoff-friction-sweep)
+[Held-out motor-action handoffs](physical_actors/actors/humanoid/README.md#held-out-motor-action-handoffs)
 
 Extend the existing kick grid and fall handoff. Include quiet controls,
 low-speed off-balance starts, single support, moving action poses, and
@@ -94,6 +104,13 @@ takeover and initialize PD targets to the current hinge angles.
 benchmark includes moderately difficult starts that a motor-driven step can save.
 
 ### 2. Learn recovery from moderate disturbances
+
+The first warm-start PPO pilot kept P1a's observations, motor targets,
+and native floor. After 100 updates it recovered on 3 of 18 later
+takeovers, compared with 2 for each standing baseline. It retained both
+baseline recoveries and all 128 quiet-standing trials. None of its
+validation recoveries included a load-bearing step. The stage gate
+remains open. [Original-observation pilot](physical_actors/actors/humanoid/README.md#moving-handoff-ppo-with-the-original-observations)
 
 Warm-start PPO from P1a with the current network. Mix quiet starts with
 recoverable kicks and moving handoffs near the measured boundary.

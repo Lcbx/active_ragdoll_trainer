@@ -104,11 +104,12 @@ def reset_fall(env, poses, kicks, modes):
 
 def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_residual_rad=None, leg_gain_scales=(),
                lateral_leg_gain=None, controller=None, comparison_policy=None, observe_motion=None,
-               observe_targets=None, return_trace=False, adjust_policy_targets=None):
+               observe_targets=None, return_trace=False, adjust_policy_targets=None, prepare_passive=None):
     """Advance paired trials or a pre-reset controller group, with optional raw trace output.
 
     The diagnostic target callback receives active row IDs and joint targets in
     radians. It leaves the actor's previous-action observation unchanged.
+    The optional preparation runs after batch reset and before the passive trace.
     """
     import torch
     from genesis.utils.geom import inv_quat, transform_by_quat
@@ -146,6 +147,8 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
         env.robot.set_dofs_kv(kd.expand(len(group), -1), leg_dofs, envs_idx=group)
     if controller is None:
         reset_fall(env, poses, kicks, len(modes))
+    if prepare_passive is not None:
+        prepare_passive(env)
 
     loads = poses.new_empty((passive_steps + steps, env.num_envs, env.n_links))
     velocity_history = poses.new_empty((passive_steps + steps + 1, env.num_envs, 2, 3))

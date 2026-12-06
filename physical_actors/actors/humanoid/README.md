@@ -4832,5 +4832,169 @@ wider correction kept four of P1a's five recoveries. The original-range
 denominator excludes the four left-kick variations because the search
 found no qualifying original-range correction for their source.
 These timed corrections establish stepping feasibility on specific
-starts. The broader confirmation panel and friction calibration remain
-open.
+starts. The independent motor-action panel below evaluates transfer
+from three new sources.
+
+### Moving-handoff friction sweep
+
+The calibration drives a translation-only sledge with the humanoid
+foot's collider dimensions and half the humanoid's mass along each
+horizontal axis. Loaded sliding samples give the measured coefficient
+as the ratio of opposing to normal floor force. The horizontal momentum
+check accounts for the known drive. The sledge uses a damped vertical
+axis and a 0.05 s contact time constant to keep the load steady. Actor
+replay uses the usual humanoid contact settings.
+
+All rows use the native surfaces during the passive prefix. At takeover,
+the treated rows set the actor's sliding coefficient to 0.6 and the
+floor's to 0.6, 1.0 or 1.25. Genesis uses the larger of the two, including
+when the sledge supplies the higher value. The native control retains
+both original coefficients. Within each controller, gains, torque caps,
+target limits, checkpoint and timed offsets stay fixed. Frozen P1a runs
+all 55 development and 20 reserved starts. Half-leg-gain neutral PD runs
+the 55 development starts. The wider-range offsets run the four source
+starts and the 20 reserved variants, using one frozen correction per
+source without retuning for friction.
+
+The report includes the upright hold and load-bearing step scores, peak
+sampled floor force per link, and an estimate of sole slip. Slip
+integrates the tangential speed at each foot's floor contact points,
+accounting for link rotation and weighting by upward force. The foot
+must carry at least 20% of body weight for the sample to count. The report
+also includes the loaded duration because falling early can reduce the
+time available to accumulate slip.
+
+```powershell
+python -m physical_actors.eval.handoff_friction --backend cpu --output build/moving-handoff/friction-cpu-v1.json
+python -m physical_actors.eval.handoff_friction --backend gpu --output build/moving-handoff/friction-gpu-v1.json
+```
+
+The CPU sledge measured all three coefficients on both axes with
+absolute error below 0.00001. It measured 1.25 again when the sledge
+carried the higher coefficient. The CPU actor runs reproduced the saved
+takeover states exactly. Native P1a and half-leg-gain PD also reproduced
+every development outcome and whether it included a step.
+
+| Floor setting | P1a CPU recoveries (with a step), 75 starts | Wider correction CPU recoveries (with a step), 24 starts | Half-gain PD CPU recoveries, 55 starts |
+|---|---:|---:|---:|
+| Native, floor 1.0 and actor 0.8 | 18 (3) | 12 (9) | 1 |
+| 0.6 | 20 (1) | 11 (3) | 0 |
+| 1.0 | 18 (2) | 13 (8) | 1 |
+| 1.25 | 17 (2) | 9 (7) | 0 |
+
+GPU matched every upright recovery count. At 0.6 it counted one more
+recovery with a step for P1a and one more for the wider correction.
+Pose and velocity matched across friction settings within 1e-5 on each
+backend. GPU differed from the saved CPU source states by at most
+6.4e-6 in qpos and 1.05e-4 in DOF velocity.
+
+Across the three treatments, the wider corrections' median slip per
+loaded foot-second was 122, 49, and 89 mm, respectively. Their 90th
+percentile of the largest chest or pelvis force per trial was 16.5,
+11.6, and 12.8 kN. The soft-leg control had progressively lower slip
+rates and 90th-percentile forearm peaks of 12.7, 9.3, and 6.7 kN.
+On the six air-to-ground soft-leg trials, 1.0 and 1.25 both had five
+settled landings, with a lower forearm peak in all six trials at
+1.25. Higher traction changed recovery and bracing differently across
+controllers. The nominal floor stays at 1.0 for the recovery pilot.
+Native and treated 1.0 have the same floor-contact coefficient.
+The treated actor's 0.6 also lowers its self-contact friction.
+
+### Held-out motor-action handoffs
+
+The test panel freezes 24 moving states from a turn, an off-balance
+reach, and a transition through single support. Each action is mirrored
+left and right, sampled after 24 and 40 motor-driven physics ticks,
+then released for 2 or 8 passive ticks before takeover. Four states have
+one foot carrying at least 10% of body weight at takeover. The other
+20 have both feet above that threshold.
+
+Generation starts upright with the native floor and motor caps. After
+12 ticks at neutral, capped PD motors drive a smooth ramp toward the
+action-specific joint targets. The root is free, and hinge torque is
+zero during the release. The archive stores the named joint offsets,
+timing, full poses and velocities, foot loads, rig identity, versions
+and seed. Replay drives the archived prefix again to preserve the
+contact history. Joint-space and root state matched exactly across all
+five CPU controllers and against the frozen archive. The scripted
+targets stop before takeover, and the policies recover autonomously.
+
+```powershell
+python -m physical_actors.eval.handoff_actions --backend cpu --output build/moving-handoff/held-out-actions-v1.json
+python -m physical_actors.eval.handoff --backend cpu --checkpoint build/p1a/seed-0/model_149.pt --comparison build/p1b-from-scratch/curriculum/model_99.pt --action-panel build/moving-handoff/held-out-actions-v1.json --output build/moving-handoff/held-out-actions-baselines-cpu-v1.json
+```
+
+| Controller | Turn | Reach | Single-support transition | Total upright |
+|---|---:|---:|---:|---:|
+| Frozen P1a | 8/8 | 8/8 | 4/8 | 20/24 |
+| Clean-start P1b | 8/8 | 8/8 | 6/8 | 22/24 |
+| Passive | 0/8 | 0/8 | 0/8 | 0/24 |
+| Neutral PD | 0/8 | 0/8 | 0/8 | 0/24 |
+| Half-leg-gain neutral PD | 0/8 | 0/8 | 0/8 | 0/24 |
+
+P1b retained all P1a recoveries and saved both mirrored starts at 40
+drive ticks and 2 release ticks. Both missed the last mirrored pair
+at 40 and 8 ticks. All upright recoveries stayed foot-only and had zero
+qualifying load-bearing steps. Use this frozen test panel to check
+transfer to moderate action poses. Use the harder handoff panel to
+measure stepping. Keep these action prefixes and states out of training
+and model selection.
+
+### Moving-handoff PPO with the original observations
+
+The seed-43 pilot warm-starts the P1a actor and its observation
+normalizer. PPO uses a fresh critic and optimizer, a fixed learning
+rate of 0.00003 and a quarter of the saved exploration standard
+deviation. The actor keeps its original inputs, target ranges, gains
+and torque caps, with the native 1.0 floor.
+
+Training draws from the 2- and 8-tick development handoffs. The mixture
+is 25% quiet (1 state), 30% kicks (16 states), 30% action poses (14 states)
+and 15% single-support starts (2 states). Resets install the archived
+pose and joint and root velocities, then arm the motors at the current
+hinge positions. The first observation uses the last recorded upward
+foot loads. Later observations use the two live physics samples as
+usual. The two single-support states come from one Walking frame.
+
+The reward favors upright foot support and lower speed. The hold and
+pose terms ramp with consecutive physics ticks under 5 degrees of chest
+tilt and 0.1 m/s pelvis speed with foot support. Brief body contact is
+allowed. Training uses the standing 10 N contact threshold for this
+hold, while the independent handoff scorer uses 1 N for non-foot
+contact. Small costs cover loaded foot-link motion, action changes and
+heavy non-foot loads. Severe tilt or low height ends an episode as a
+failure, and reaching four seconds truncates it.
+
+```powershell
+python -m physical_actors.train.recovery --backend gpu --warm-start build/p1a/seed-0/model_149.pt --development build/moving-handoff/paired-development-v2.json --output build/recovery/p1a-original-obs-seed-43
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 16 --reference build/walking-reference/walking.npz --checkpoint build/p1a/seed-0/model_149.pt --comparison build/recovery/p1a-original-obs-seed-43/model_99.pt --output build/recovery/later-handoff-validation-cpu-v1.json
+```
+
+Training completed 100 updates with 512 actors and 24 control steps
+per update (1,228,800 transitions). All updates reported zero
+simulation faults and invalid actions. The comparison uses the final
+checkpoint at update index 99. Validation uses 18 development cases
+at a reserved 16-tick takeover time. It shares the directions, strengths
+and motion source with training. The 24 independent motor-action test
+starts remain reserved for final evaluation.
+
+| Controller | Kick recovery | Action-pose recovery | Air-to-ground recovery | Quiet standing |
+|---|---:|---:|---:|---:|
+| Frozen P1a | 2/8 | 0/8 | 0/2 | 128/128 |
+| Clean-start P1b | 2/8 | 0/8 | 0/2 | 128/128 |
+| Recovery PPO | 3/8 | 0/8 | 0/2 | 128/128 |
+
+CPU replay reproduced the archived pose and velocity at all 18
+takeovers and every P1a controller row, so the archived P1b scores
+apply to the same starts. The pilot kept both common baseline
+recoveries and saved the 0.25 m/s right kick. Its only qualifying step
+was followed by a settled landing. The nominal trials paired the same
+128 yaws over 10 seconds. Mean tilt was 2.39 degrees for the pilot,
+2.54 for P1a and 1.37 for P1b. Quiet replay reports are under
+`build/recovery/quiet-*-cpu-v1.json`.
+
+The 8-tick diagnostic includes training starts. The pilot recovered on
+the same 5 of 19 trials as P1a, with one qualifying recovery step
+versus P1a's three. P1b recovered on 6 of 19. The pilot and P1a both
+missed the two single-support starts. The pilot's 0.27 m forward-kick
+step occurred on a start where P1a also stepped and recovered.

@@ -1,7 +1,9 @@
 import numpy as np
 import pytest
 
-from physical_actors.eval.handoff import development_cases, load_bearing_steps, score_motion
+from physical_actors.eval.handoff import development_cases, frozen_state_error, load_bearing_steps, score_motion
+from physical_actors.eval.handoff_actions import action_batches, action_cases, mirrored
+from physical_actors.tasks.recovery import VALIDATION_TICKS, training_pools
 
 
 def test_handoff_step_requires_post_takeover_placement_and_sustained_load():
@@ -75,3 +77,41 @@ def test_development_panel_includes_multiple_takeover_times_and_quiet_control():
     cases = [case for batch in batches for case in batch]
     assert {case["family"] for case in cases} == {"quiet", "off_balance", "action_pose", "air_to_ground"}
     assert sum(case["family"] == "quiet" for case in cases) == 1
+
+
+def test_held_out_panel_mirrors_actions_and_batches_equal_takeover_times():
+    cases = action_cases()
+    batches = list(action_batches(cases))
+    assert len(cases) == 24
+    assert [{(row["drive_steps"], row["passive_steps"]) for row in batch} for batch in batches] == [
+        {(24, 2)}, {(24, 8)}, {(40, 2)}, {(40, 8)},
+    ]
+    for batch in batches:
+        assert {row["family"] for row in batch} == {"turn", "reach", "single_support_transition"}
+        for right, left in zip(batch[::2], batch[1::2], strict=True):
+            assert (right["side"], left["side"]) == ("right", "left")
+            assert right["family"] == left["family"]
+            assert left["target_offsets_rad"] == mirrored(right["target_offsets_rad"])
+    assert mirrored({"chest_z": 0.4, "thigh_l_y": 0.3, "upper_arm_r_x": 0.2}) == {
+        "chest_z": -0.4, "thigh_r_y": -0.3, "upper_arm_l_x": 0.2,
+    }
+
+
+@pytest.mark.parametrize("actual", (None, [np.nan, 0.5], [0.0], [0.001, 0.5]))
+def test_action_replay_rejects_a_missing_or_changed_takeover_state(actual):
+    with pytest.raises(RuntimeError, match="takeover state"):
+        frozen_state_error([0.0, 0.5], actual, 1e-5)
+    assert frozen_state_error([0.0, 0.5], [1e-6, 0.5], 1e-5) == pytest.approx(1e-6)
+
+
+def test_recovery_training_excludes_validation_timing_and_airborne_family():
+    cases = [row | {"handoff_loaded_feet": 2} for batch in development_cases() for row in batch]
+    for row in cases:
+        if row["passive_steps"] == 8 and row["frame"] == 20 and row["kick_direction"] in ("left", "forward"):
+            row["handoff_loaded_feet"] = 1
+    pools = training_pools(cases)
+    assert {name: len(rows) for name, rows in pools.items()} == {
+        "quiet": 1, "kick": 16, "action_pose": 14, "single_support": 2,
+    }
+    assert all(row["passive_steps"] != VALIDATION_TICKS and row["family"] != "air_to_ground"
+               for rows in pools.values() for row in rows)

@@ -52,6 +52,44 @@ def genesis_cpu(monkeypatch, tmp_path):
         gs.destroy()
 
 
+def test_recovery_reset_restores_velocity_and_distinguishes_timeout(genesis_cpu):
+    import torch
+
+    from physical_actors.envs.recovery import RecoveryEnv
+    from physical_actors.envs.standing import StandingEnv
+
+    cfg = StandingConfig(num_envs=2)
+    base = StandingEnv(cfg)
+    velocity = torch.zeros_like(base.robot.get_dofs_velocity()[0])
+    velocity[base.root_dofs[1]] = 0.2
+    case = dict(passive_steps=8, handoff_qpos=base.reset_qpos.tolist(), handoff_dof_velocity=velocity.tolist(),
+                handoff_foot_load_bw=[0.6, 0.0], handoff_loaded_feet=1)
+    rows = [case | dict(family=family, handoff_loaded_feet=feet)
+            for family, feet in (("quiet", 2), ("off_balance", 2), ("action_pose", 2), ("action_pose", 1))]
+    report = dict(panel="moving_handoff_development_v2", rig_sha256=base.contract["mjcf_sha256"],
+                  joints=[j["name"] for j in base.contract["joints"]], physics_dt_s=cfg.physics_dt,
+                  feet=[base.links.names[i] for i in base.feet], cases=rows)
+    env = RecoveryEnv(cfg, report, seed=3)
+    torch.testing.assert_close(env.robot.get_dofs_velocity(), velocity.expand(2, -1))
+    env.previous_action[:] = 0.2
+    env.hold_ticks[:] = 5
+    forces = torch.zeros((2, env.n_links, 3), device=env.device)
+    contact = torch.zeros_like(forces[..., 2], dtype=torch.bool)
+    env._reset_handoffs(torch.tensor([0], device=env.device), forces, contact)
+    assert env.hold_ticks.tolist() == [0, 5]
+    assert env.previous_action[0].count_nonzero() == 0
+    torch.testing.assert_close(env.previous_action[1], torch.full_like(env.neutral, 0.2))
+    assert contact[:, env.feet].tolist() == [[True, False], [False, False]]
+    env.episode_length_buf[1] = env.max_episode_length - 1
+    actions = torch.zeros_like(env.previous_action)
+    actions[0] = torch.nan
+    obs, rewards, done, extras = env.step(actions)
+    assert done.tolist() == [True, True]
+    assert extras["time_outs"].tolist() == [False, True]
+    assert rewards.isfinite().all() and obs["actor"].isfinite().all()
+    assert env.episode_length_buf.tolist() == [0, 0]
+
+
 @pytest.mark.parametrize("wide_leg,wide_ankle", [(True, False), (False, True), (True, True)])
 def test_get_up_wide_targets_match_recorded_directional_scales(genesis_cpu, monkeypatch, wide_leg, wide_ankle):
     import torch
