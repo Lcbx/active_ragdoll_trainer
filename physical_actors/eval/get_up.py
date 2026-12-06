@@ -85,18 +85,21 @@ def evaluate(bank, *, split, backend, seed, per_posture, checkpoint=None):
     versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
     cfg = StandingConfig(episode_seconds=EPISODE_SECONDS)
     contract_version = CONTRACT_VERSION
+    wide_leg_targets = False
     if loaded is not None:
         identity = loaded.state["identity"]
         if any(identity["versions"][name] != versions[name] for name in ("genesis-world", "rsl-rl-lib")):
             raise ValueError("checkpoint Genesis or RSL-RL version differs from evaluation")
         cfg = StandingConfig(**loaded.contract["task"])
-        contract_version = loaded.contract.get("get_up", {}).get("version")
+        get_up = loaded.contract.get("get_up", {})
+        contract_version = get_up.get("version")
+        wide_leg_targets = get_up.get("wide_leg_targets", False)
 
     with genesis_session(backend, seed=seed) as gs, torch.inference_mode():
         if backend == "gpu" and gs.backend == gs.cpu:
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
         env = GetUpEnv(replace(cfg, num_envs=per_posture * len(POSTURES)), bank, split=split, seed=seed,
-                       contract_version=contract_version)
+                       contract_version=contract_version, wide_leg_targets=wide_leg_targets)
         rows = select_rows(env.postures, env.walking_frames, per_posture, seed)
         if len(rows) != env.num_envs:
             raise ValueError("requested more starts per posture than the split contains")

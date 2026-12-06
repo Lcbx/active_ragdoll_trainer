@@ -4269,3 +4269,117 @@ all timed out, while the nominal upright check passed 72/72. Training and
 replay recorded no invalid actions or simulator faults. The validation gate
 was missed, so the pilot stopped before test replay. See `clip-119.json` and
 `val-119.json` in the run directory above.
+
+#### Second standing-up clip screen
+
+The same CPU screen accepted 17 of 51 poses from `Standing Up 2.fbx`,
+compared with 100 of 183 from `Standing Up.fbx`.
+
+| Aligned pelvis height (% of nominal) | `Standing Up.fbx` accepted | `Standing Up 2.fbx` accepted |
+| --- | ---: | ---: |
+| Below 60% | 14 | 4 |
+| 60% to below 90% | 0 | 0 |
+| 90% to below 97.5% | 10 | 13 |
+| At least 97.5% | 76 | 0 |
+
+The combined screen still leaves a gap from 59.6% to 90.8% of nominal
+pelvis height. The second clip has 17 candidates between 60% and 90%.
+All 17 exceed the 30-degree world orientation error limit on the left foot,
+while both ankle fits relative to the source shins are within 30 degrees on
+all 17. This points to error accumulated earlier in the leg chain. Three of
+the 17 also collide after floor alignment. Refitting the ankles against the
+retargeted shins with the same mechanical limits passed the same 17 frame
+IDs. Floor alignment moved two previously accepted frames down to 89.0% and
+89.7% of nominal height, with 16 and 15 hinges outside the policy target
+range. The gap below 89% remained.
+
+Each accepted second-clip pose has 11 to 20 hinges outside the policy target
+range. Both knees and both elbows are outside on every accepted pose. The
+right knee was fitted at −134.6° to −30.5°, against a target range of −22.9°
+to 2.6°. Clipping the fitted joint angles to the current targets changes at
+least one body orientation by a median 68.7° per accepted pose. These are
+static measurements. The original curriculum was retained and no PPO run
+was started. The CPU screen, ankle refit screen and joint diagnostics are
+under `build/p4b-get-up-clip-2`.
+
+```powershell
+New-Item -ItemType Directory -Force build/p4b-get-up-clip-2 | Out-Null
+blender --background --factory-startup --python-exit-code 1 --python tools/export_mixamo_motion.py -- "scenes/resources/Standing Up 2.fbx" build/p4b-get-up-clip-2/standing-up-2-source.json
+python -m physical_actors.refs.get_up build/p4b-get-up-clip-2/standing-up-2-source.json build/p4b-get-up-clip-2/screen --backend cpu
+```
+
+#### P4b motor-only crouch probe
+
+The CUDA probe ran 324 matched pairs from the nominal upright pose with a
+free pelvis. Each pair used the same smooth crouch and rise commands with
+ankle and hip balance feedback. The wider variant extended only the four
+hip and knee pitch targets to the rig limits minus the existing 0.02 rad
+margin. The mechanical limits, PD gains, torque caps, and 60 Hz control
+rate were identical. Success required the get-up task's one-second standing
+gate after the rise began. Earlier feedback settings lost balance at zero
+depth, so the final sweep included fore-aft support feedback and repeated
+the upright controls.
+
+| Target range | Standing holds | Lowest pelvis at start of a successful rise | Minimum pelvis before that rise |
+| --- | ---: | ---: | ---: |
+| Current | 31/324 | 96.9% of nominal | 96.9% |
+| Wider hip and knee pitch | 28/324 | 86.8% of nominal | 86.0% |
+
+The deepest successful crouches kept both feet loaded after the initial
+drop to the floor, had no non-foot ground contact during descent, and had
+no hip, knee, or ankle motor samples at 95% of the torque cap. At the turn,
+the deepest wider-target crouch had 62.7 degrees of actual right knee
+flexion and under 0.5 mm/s of horizontal foot speed. The widening increased
+the demonstrated depth on this command grid. The counts measure scripted
+recovery from an upright start.
+
+The three successful middle-height crouches were aligned to 2 mm above the
+floor and replayed from zero velocity. All three passed the collision screen
+and held standing with the wider targets. All three fell with the current
+targets. In the deepest paired replay, the current targets broke two-foot
+support during the initial extension and the center of mass moved forward
+of the feet before the fall. The wider targets recovered with a gradual
+extension. The measured result applies to this controller and these poses.
+
+`build/p4b-crouch-probe/wider-bank/resets.npz` contains the first clip's
+100 poses plus the three verified crouches at 87.1% to 87.7% of nominal
+pelvis height. The loader verified all 103 poses against the rig and hinge
+order. The bank retains the initial pools of 76 and 86 poses and adds the
+crouches to the final pool. Its gap runs from 32.9% to 87.1% of nominal
+pelvis height. Counting the separate second-clip screen raises the lower
+edge to 59.6%. The new rows were verified for the wider targets. The
+default get-up trainer still uses the current targets. No PPO was run.
+The sweep and stationary replay reports are under `build/p4b-crouch-probe`.
+
+#### P4b wider get-up targets
+
+Pass `--wide-leg-targets` to `physical_actors.train.get_up` to extend
+`thigh_l_x`, `thigh_r_x`, `shin_l_x`, and `shin_r_x` to the mechanical
+hinge limits minus the configured action margin. The checkpoint contract
+records the option and the exact per-joint directional scales in radians.
+`physical_actors.eval.get_up` recreates that mapping from the checkpoint.
+Use the option when training with the wider-target crouch bank above.
+
+The scripted rise was replayed on CUDA from the three screened crouches
+at their original heading. Each crouch had one unperturbed start and
+24 starts per perturbation group from seed 907. Pose perturbations
+independently sampled up to 2 degrees of pelvis pitch and roll and up to
+2 degrees at each hip and knee pitch hinge. The moving starts also
+sampled up to 0.06 m/s along each horizontal root axis. The probe aligned
+each pose 2 mm above the floor, verified clearance, and clipped 15 of the
+deepest crouch's starts to the mechanical hip limit. After reset, only
+motor commands drove the actor. Each trial had 3.5 seconds to achieve
+the get-up task's one-second standing hold.
+
+| Bank frame | Pelvis height | From rest | Pose perturbations | Pose and velocity perturbations |
+| --- | ---: | ---: | ---: | ---: |
+| 184 | 87.1% | 1/1 | 9/24 | 8/24 |
+| 185 | 87.4% | 1/1 | 17/24 | 15/24 |
+| 186 | 87.7% | 1/1 | 24/24 | 24/24 |
+
+Two crouches missed the imitation gate of 18 holds per 24 trials in each
+perturbation group. No imitation model was fitted. The fixed-heading
+probe used three closely related crouches and had zero simulator faults
+or invalid actions. A separate 16-transition CPU smoke run verified
+that evaluation can reload a wider-target PPO checkpoint. The perturbation
+report is `build/p4b-crouch-probe/perturbed-pilot-v2/report.json`.

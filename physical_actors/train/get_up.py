@@ -15,7 +15,8 @@ from physical_actors.tasks.standing import StandingConfig
 from physical_actors.train.standing import _git_state, ppo_config
 
 
-def train(output, *, bank, backend, seed, num_envs, iterations, steps, learning_rate, clip_resets=None):
+def train(output, *, bank, backend, seed, num_envs, iterations, steps, learning_rate, clip_resets=None,
+          wide_leg_targets=False):
     import torch
     from rsl_rl.runners import OnPolicyRunner
 
@@ -34,7 +35,7 @@ def train(output, *, bank, backend, seed, num_envs, iterations, steps, learning_
         if backend == "gpu" and gs.backend == gs.cpu:
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
         env = GetUpEnv(cfg, bank, split="train", seed=seed, clip_resets=clip_resets,
-                       curriculum_steps=iterations * steps)
+                       curriculum_steps=iterations * steps, wide_leg_targets=wide_leg_targets)
         encoded = encode_contract(env.contract)
         versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
         identity = dict(contract_sha256=sha256(encoded).hexdigest(), ppo=ppo,
@@ -68,6 +69,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bank", type=Path, required=True)
     parser.add_argument("--clip-resets", type=Path, help="screened animation resets for the training curriculum")
+    parser.add_argument("--wide-leg-targets", action="store_true",
+                        help="allow hip and knee pitch targets up to the rig limits minus the action margin")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="gpu")
     parser.add_argument("--seed", type=int, default=43)
@@ -77,7 +80,8 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     args = parser.parse_args()
     train(args.output, bank=args.bank, backend=args.backend, seed=args.seed, num_envs=args.envs,
-          iterations=args.iterations, steps=args.steps, learning_rate=args.learning_rate, clip_resets=args.clip_resets)
+          iterations=args.iterations, steps=args.steps, learning_rate=args.learning_rate, clip_resets=args.clip_resets,
+          wide_leg_targets=args.wide_leg_targets)
 
 
 if __name__ == "__main__":
