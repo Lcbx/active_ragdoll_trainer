@@ -52,27 +52,34 @@ def genesis_cpu(monkeypatch, tmp_path):
         gs.destroy()
 
 
-def test_get_up_wide_targets_match_recorded_directional_scales(genesis_cpu, monkeypatch):
+@pytest.mark.parametrize("wide_leg,wide_ankle", [(True, False), (False, True), (True, True)])
+def test_get_up_wide_targets_match_recorded_directional_scales(genesis_cpu, monkeypatch, wide_leg, wide_ankle):
     import torch
 
     from physical_actors.envs import get_up
 
     monkeypatch.setattr(get_up, "load_bank", lambda *_args, **_kwargs: ([], [], []))
     cfg = StandingConfig(num_envs=1, directional_action_scale=True)
-    env = get_up.GetUpEnv(cfg, None, split="val", seed=3, wide_leg_targets=True)
+    env = get_up.GetUpEnv(cfg, None, split="val", seed=3, wide_leg_targets=wide_leg, wide_ankle_targets=wide_ankle)
 
     names = [joint["name"] for joint in env.contract["joints"]]
-    wide = [names.index(name) for name in ("thigh_l_x", "thigh_r_x", "shin_l_x", "shin_r_x")]
-    other = [i for i in range(len(names)) if i not in wide]
+    leg = [names.index(name) for name in ("thigh_l_x", "thigh_r_x", "shin_l_x", "shin_r_x")] if wide_leg else []
+    ankle = [names.index(name) for name in ("foot_l_x", "foot_r_x")] if wide_ankle else []
+    positive = leg + ankle
     ones = torch.ones_like(env.previous_action)
     low, high = env._position_targets(-ones)[0], env._position_targets(ones)[0]
     model_low = env.low + cfg.action_margin_rad
     model_high = env.high - cfg.action_margin_rad
-    torch.testing.assert_close(low[wide], model_low[wide])
-    torch.testing.assert_close(high[wide], model_high[wide])
-    torch.testing.assert_close(env.negative_scale[other], ((env.neutral - env.low) / 2).clamp(max=0.4)[other])
-    torch.testing.assert_close(env.positive_scale[other], ((env.high - env.neutral) / 2).clamp(max=0.4)[other])
-    assert env.contract["get_up"]["wide_leg_targets"] is True
+    expected_negative = ((env.neutral - env.low) / 2).clamp(max=0.4)
+    expected_positive = ((env.high - env.neutral) / 2).clamp(max=0.4)
+    expected_negative[leg] = (env.neutral - model_low)[leg]
+    expected_positive[positive] = (model_high - env.neutral)[positive]
+    torch.testing.assert_close(low, (env.neutral - expected_negative).clamp_min(model_low))
+    torch.testing.assert_close(high, (env.neutral + expected_positive).clamp_max(model_high))
+    torch.testing.assert_close(env.negative_scale, expected_negative)
+    torch.testing.assert_close(env.positive_scale, expected_positive)
+    assert env.contract["get_up"].get("wide_leg_targets") == (True if wide_leg else None)
+    assert env.contract["get_up"].get("wide_ankle_targets") == (True if wide_ankle else None)
     assert env.contract["action"]["negative_scale_rad"] == env.negative_scale.tolist()
     assert env.contract["action"]["positive_scale_rad"] == env.positive_scale.tolist()
 

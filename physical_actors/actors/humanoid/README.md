@@ -4383,3 +4383,109 @@ probe used three closely related crouches and had zero simulator faults
 or invalid actions. A separate 16-transition CPU smoke run verified
 that evaluation can reload a wider-target PPO checkpoint. The perturbation
 report is `build/p4b-crouch-probe/perturbed-pilot-v2/report.json`.
+
+#### P4b crouch feedback gain comparison
+
+The CUDA probe replayed each of the three crouches at fore-aft feedback
+gains 0.5, 2.0 and 4.0 with identical starts from screening seed 908.
+The motor command sequence, reset clearance, perturbation ranges and
+3.5-second trial limit were the same as in the wider-target probe.
+On each seed, 15 of the 49 starts for frame 184 hit a mechanical hip
+limit when applying the perturbation.
+
+| Trials | Gain | Bank frame | Unperturbed | Pose | Pose and velocity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Screening | 0.5 | 184 | 1/1 | 9/24 | 8/24 |
+| Screening | 0.5 | 185 | 0/1 | 6/24 | 6/24 |
+| Screening | 0.5 | 186 | 0/1 | 6/24 | 3/24 |
+| Screening | 2.0 | 184 | 1/1 | 21/24 | 15/24 |
+| Screening | 2.0 | 185 | 1/1 | 21/24 | 20/24 |
+| Screening | 2.0 | 186 | 1/1 | 14/24 | 10/24 |
+| Screening | 4.0 | 184 | 1/1 | 23/24 | 20/24 |
+| Screening | 4.0 | 185 | 1/1 | 24/24 | 24/24 |
+| Screening | 4.0 | 186 | 1/1 | 24/24 | 24/24 |
+| Confirmation | 4.0 | 184 | 1/1 | 23/24 | 17/24 |
+| Confirmation | 4.0 | 185 | 1/1 | 22/24 | 24/24 |
+| Confirmation | 4.0 | 186 | 1/1 | 24/24 | 23/24 |
+
+Gain 4.0 was selected on screening because it had the most holds in its
+worst perturbation group among gains that recovered from all three
+unperturbed starts. On fresh perturbations from seed 909, frame 184
+missed the 18/24 minimum for moving starts by one hold. The imitation
+pilot remains deferred. There were zero simulator faults or invalid
+actions across the 588 replays. The report and sampled starts are in
+`build/p4b-crouch-probe/gain-probe-v1`. The probe covers these three
+closely related crouches at their original heading.
+
+#### P4b crouch ankle pitch range
+
+The instrumented gain-4.0 replay reproduced all 147 seed-909 outcomes.
+Among the deepest crouch's moving starts, the seven misses and all 17
+successes had both feet carry more than 10 N at every sample from 0.22
+to 0.98 seconds. These were instantaneous samples at 60 Hz. At least
+one ankle pitch target was clipped for a median 47 of those 47 samples
+on the misses and zero on the successes. At 0.50 seconds the median
+fore-aft center-of-mass offset from the midpoint of the foot colliders
+was −10.05 cm on the misses and −0.31 cm on the successes, in world Y.
+
+The paired CUDA trials raised only the positive target endpoint for
+both ankle pitch hinges, from 0.30 to 0.58 rad. The new endpoint is
+the 0.60 rad mechanical limit minus the 0.02 rad action margin.
+The controller still used gain 4.0, with the same perturbation ranges
+and 3.5-second trial limit.
+
+| Seed | Baseline holds, all starts | Wider ankle holds, all starts | Baseline holds, frame 184 moving | Wider ankle holds, frame 184 moving |
+| --- | ---: | ---: | ---: | ---: |
+| 909 (diagnostic) | 136/147 | 147/147 | 17/24 | 24/24 |
+| 911 (fresh) | 141/147 | 147/147 | 22/24 | 24/24 |
+
+On the seven original moving misses, the wider range brought the
+median offset at 0.50 seconds to −4.43 cm and the median ankle
+clipping count from 0.22 to 0.98 seconds to zero. The wider range
+passed all six fresh perturbation groups and all three unperturbed
+starts. There were zero simulator faults or invalid actions in the
+paired trials. These seeds perturb the same three crouches at their
+original heading. The reports, paired starts and traces are under
+`build/p4b-crouch-probe/ankle-range-v1`.
+
+#### P4b crouch imitation pilot
+
+The get-up trainer accepts `--wide-ankle-targets` independently of
+`--wide-leg-targets`. It extends the positive pitch endpoint of
+`foot_l_x` and `foot_r_x` to the mechanical limit minus the action
+margin. The checkpoint records the option and exact directional scales.
+The evaluator reconstructs the mapping from the checkpoint.
+
+The CUDA pilot used both wider mappings and collected 16,288
+observation-action pairs from 147 successful gain-4.0 scripted rises
+on seed 44. The actor used the 105 standard get-up observations and
+predicted 26 normalized motor actions. A 512/256/128 ELU MLP with
+observation normalization was fitted for 25 epochs with Adam at
+0.0003 and minibatches of up to 512 samples. The saved actor had a
+mean squared action error of 0.000045 over the training examples.
+
+The comparison used identical starts for all three controllers. Seed
+912 generated 144 perturbations that were disjoint from training. The
+three nominal starts were shared with training. Each controller had
+3.5 seconds to achieve a one-second hold.
+
+| Bank frame | Scripted, nominal / pose / moving | Imitation, nominal / pose / moving | Neutral PD, nominal / pose / moving |
+| --- | --- | --- | --- |
+| 184 | 1/1 · 24/24 · 24/24 | 0/1 · 0/24 · 0/24 | 0/1 · 0/24 · 0/24 |
+| 185 | 1/1 · 24/24 · 24/24 | 0/1 · 0/24 · 0/24 | 0/1 · 0/24 · 0/24 |
+| 186 | 1/1 · 24/24 · 24/24 | 0/1 · 0/24 · 0/24 | 0/1 · 0/24 · 0/24 |
+
+Only the scripted controller cleared 18/24 in each of the six
+perturbation groups and held all three nominal starts. The imitation
+policy recorded zero qualifying hold steps. Neutral PD held at most
+0.05 seconds. All 441 trials completed without simulator faults or
+reported invalid actions. Twelve starts reached a mechanical joint
+limit when applying the pose perturbation.
+
+The pilot covers small perturbations of three crouches at a fixed
+heading. A separate CUDA smoke run reloaded the checkpoint through
+the standard evaluator. The policy, passive ragdoll and neutral PD
+each held standing on 0/12 settled validation starts. Neutral PD held
+standing on all 12 upright sanity starts. The checkpoint, training
+examples, test starts and reports are in
+`build/p4b-crouch-probe/ankle-imitation-v1`.

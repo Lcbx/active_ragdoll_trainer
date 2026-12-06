@@ -14,16 +14,17 @@ from physical_actors.tasks.standing import REWARD_WEIGHTS, standing_terms
 
 
 WIDE_LEG_JOINTS = ("thigh_l_x", "thigh_r_x", "shin_l_x", "shin_r_x")
+WIDE_ANKLE_JOINTS = ("foot_l_x", "foot_r_x")
 
 
 class GetUpEnv(StandingEnv):
     def __init__(self, cfg, bank, *, split, seed, clip_resets=None, curriculum_steps=None,
-                 contract_version=get_up.CONTRACT_VERSION, wide_leg_targets=False):
+                 contract_version=get_up.CONTRACT_VERSION, wide_leg_targets=False, wide_ankle_targets=False):
         legacy = contract_version == get_up.LEGACY_CONTRACT_VERSION
         if contract_version != get_up.CONTRACT_VERSION and (not legacy or split not in ("val", "test")):
             raise ValueError("unsupported get-up observation contract for this split")
-        if wide_leg_targets and (legacy or not cfg.directional_action_scale):
-            raise ValueError("wide leg targets require the current get-up contract and directional action scales")
+        if (wide_leg_targets or wide_ankle_targets) and (legacy or not cfg.directional_action_scale):
+            raise ValueError("wide targets require the current get-up contract and directional action scales")
         if clip_resets is not None:
             if split != "train":
                 raise ValueError("clip resets require the training split")
@@ -40,8 +41,8 @@ class GetUpEnv(StandingEnv):
         if self.joint_qpos != list(range(7, 7 + self.num_actions)):
             raise ValueError("fallen reset bank requires the active free-root joint order")
         self.contract["get_up"] = get_up.contract(contract_version)
-        if wide_leg_targets:
-            self._widen_leg_targets()
+        if wide_leg_targets or wide_ankle_targets:
+            self._widen_targets(wide_leg_targets, wide_ankle_targets)
         poses, self.postures, self.walking_frames = load_bank(bank, split, self.contract, include_sources=True)
         self.poses = self.neutral.new_tensor(poses)
         self.split = split
@@ -64,15 +65,20 @@ class GetUpEnv(StandingEnv):
         if split == "train":
             self.reset_all()
 
-    def _widen_leg_targets(self):
+    def _widen_targets(self, wide_leg_targets, wide_ankle_targets):
         names = [joint["name"] for joint in self.contract["joints"]]
-        indices = [names.index(name) for name in WIDE_LEG_JOINTS]
         margin = self.cfg.action_margin_rad
-        self.negative_scale[indices] = self.neutral[indices] - (self.low[indices] + margin)
-        self.positive_scale[indices] = (self.high[indices] - margin) - self.neutral[indices]
+        if wide_leg_targets:
+            leg = [names.index(name) for name in WIDE_LEG_JOINTS]
+            self.negative_scale[leg] = self.neutral[leg] - (self.low[leg] + margin)
+            self.positive_scale[leg] = (self.high[leg] - margin) - self.neutral[leg]
+            self.contract["get_up"]["wide_leg_targets"] = True
+        if wide_ankle_targets:
+            ankle = [names.index(name) for name in WIDE_ANKLE_JOINTS]
+            self.positive_scale[ankle] = (self.high[ankle] - margin) - self.neutral[ankle]
+            self.contract["get_up"]["wide_ankle_targets"] = True
         self.contract["action"].update(negative_scale_rad=self.negative_scale.tolist(),
                                        positive_scale_rad=self.positive_scale.tolist())
-        self.contract["get_up"]["wide_leg_targets"] = True
 
     def _reset_poses(self, ids, poses):
         if not len(ids):
