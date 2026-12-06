@@ -1,4 +1,64 @@
-# Dummy asset inspection
+# Humanoid actor
+
+## MimicKit AMP humanoid
+
+Fresh runs of `physical_actors.train.standing` use `mimickit_amp`.
+The source is the [MimicKit humanoid MJCF](https://github.com/xbpeng/MimicKit/blob/a2c41528c2a34b638611f6c618e4a59f0e151179/data/assets/humanoid/humanoid.xml)
+at commit `a2c41528`, vendored with its [Apache 2.0 license](mimickit/LICENSE).
+The adapter preserves the body layout, collider dimensions, densities,
+joint ranges, and armature. It converts the source frame to +Z up, +Y
+forward, +X right, assigns semantic joint and link names, and sets a
+near-straight standing pose with the arms down. Source actuator limits
+and stiffness/damping values are supplied to Genesis as capped position
+PD parameters. Genesis raises the source contact time constant from 0.015 s
+to 0.01667 s at the current 120 Hz physics rate.
+
+The actor has a free root, 15 links, 18 collision shapes, and 28 motors.
+Genesis reports a mass of 50.05 kg, a collision-free standing reset, and
+sliding friction coefficients of 1.0 at both feet and the floor.
+Its feet are 17.7 × 9 × 5.5 cm boxes with ankle pitch, roll, and yaw.
+The hands are fixed spherical colliders. The policy has 98 base actor
+inputs and 28 PD target outputs at 60 Hz. Existing checkpoints select
+their recorded rig automatically for replay, resume, and warm start.
+Use `--rig humanoid_v0` on fresh commands below that reproduce earlier
+experiments. The old Walking and get-up banks belong to that rig.
+
+Generate quiet, kick, and motor-driven action starts directly on the
+MimicKit rig for the first recovery pilot. The training archive records
+the full physics state at takeover, rig identity, and foot loads. The
+CPU integration run produced 74 starts across all four reset pools and
+completed one PPO update for both standing and recovery. These runs
+verify the pipeline. Long-horizon standing and recovery are still unmeasured.
+AMP always uses directional PD offsets. The legacy `--directional-action-scale`
+flag has no effect on its checkpoint contract.
+
+```powershell
+python -m physical_actors.actors.humanoid.smoke --backend cpu
+python -m physical_actors.train.standing build/amp-standing --backend gpu --envs 4096 --iterations 150 --seed 0
+python -m physical_actors.eval.handoff_actions --training --output build/amp-recovery-train.json
+python -m physical_actors.train.recovery --backend gpu --warm-start build/amp-standing/model_149.pt --development build/amp-recovery-train.json --wide-leg-targets --recovery-observations --limb-observations --output build/amp-recovery
+```
+
+After selecting checkpoints on validation, generate and replay the 24-start
+confirmation panel. It uses mirrored cross-body reaches, lateral weight
+shifts, and staggered pivots, with 22- or 42-tick motor prefixes and 10- or
+14-tick passive handoffs. Use the same backend to generate and replay the
+panel. The evaluator checks the recorded takeover pose and velocity.
+
+```powershell
+python -m physical_actors.eval.handoff_actions --backend cpu --output build/amp-recovery-test.json
+python -m physical_actors.eval.handoff --backend cpu --checkpoint build/amp-standing/model_149.pt --comparison build/amp-recovery/model_99.pt --action-panel build/amp-recovery-test.json --output build/amp-handoff-test-report.json
+```
+
+Select a standing checkpoint with a verified quiet hold before the recovery
+run. The first recovery milestone is a step that relocates the foot, accepts
+load, and ends in a quiet hold. Prioritize loaded ankle and sole checks and
+training on the transition from touchdown to stable support. The
+[curriculum](../../../active_ragdolls.md#2-learn-recovery-from-moderate-disturbances)
+defines the validation split and progression. The histories below cover
+the provisional rig.
+
+## Dummy asset inspection
 
 Run `python -m physical_actors.actors.humanoid.assets` from the repository root
 to print the skin hierarchy, local rest transforms and clip diagnostics as JSON.
@@ -1161,7 +1221,7 @@ screen and confirmation.
 
 ## Provisional physical model
 
-`python -m physical_actors.actors.humanoid.rig build/humanoid_v0` writes MJCF
+`python -m physical_actors.actors.humanoid.rig build/humanoid_v0 --rig humanoid_v0` writes MJCF
 and ordered joint metadata. The model has a free root, 13 bodies, 26 hinge
 motors and 70 kg total mass; +Z is up, +Y is forward and +X is the actor's
 right. The elbow range bends the forearm forward and the knee range bends the
@@ -1173,7 +1233,7 @@ are region labels only, not a skinning or animation-retargeting transform.
 Per-joint action scales are deliberately conservative near asymmetric limits;
 they need review before training, especially the knees and elbows.
 
-`python -m physical_actors.actors.humanoid.smoke --backend cpu` creates two
+`python -m physical_actors.actors.humanoid.smoke --backend cpu --rig humanoid_v0` creates two
 Genesis environments, commands the motors and checks finite state and subset
 reset isolation for positions, velocities and position-controller behavior. It
 steps once after the reset to check motor forces against the expected targets.
@@ -1191,7 +1251,7 @@ to 0.21 m removed that warning in the 60-step CPU smoke run. This is a
 provisional geometry adjustment, not validation of self-collision throughout
 the joint ranges or of visual alignment.
 
-`python -m physical_actors.actors.humanoid.motor_probe --backend cpu` measures
+`python -m physical_actors.actors.humanoid.motor_probe --backend cpu --rig humanoid_v0` measures
 each hinge independently in both directions using 52 batched environments. It
 reports final and maximum displacement as fractions of the requested offset,
 sampled settling time within 5% of the target, and the largest observed
@@ -4920,7 +4980,7 @@ five CPU controllers and against the frozen archive. The scripted
 targets stop before takeover, and the policies recover autonomously.
 
 ```powershell
-python -m physical_actors.eval.handoff_actions --backend cpu --output build/moving-handoff/held-out-actions-v1.json
+python -m physical_actors.eval.handoff_actions --rig humanoid_v0 --backend cpu --output build/moving-handoff/held-out-actions-v1.json
 python -m physical_actors.eval.handoff --backend cpu --checkpoint build/p1a/seed-0/model_149.pt --comparison build/p1b-from-scratch/curriculum/model_99.pt --action-panel build/moving-handoff/held-out-actions-v1.json --output build/moving-handoff/held-out-actions-baselines-cpu-v1.json
 ```
 
@@ -5289,3 +5349,48 @@ later. The remaining step came late in the mild forward kick, which
 made only foot contacts before timing out.
 Step-bank PPO remains the upright-recovery reference. The independent
 action panel remains reserved.
+
+### Post-step stabilization on learner states
+
+Replay both imitation fits on the 21 motor-verified training handoffs.
+Take the first qualifying step per trial whose foot has already sustained
+at least 0.20 body weights of load for 0.10 seconds. Archive the state at
+the next control boundary, while the actor still meets its failure limits
+and has made only foot contacts since the training handoff. Compare three
+seconds of uninterrupted imitation with three-second branches from the
+same archived state.
+
+The CPU branches restore generalized positions and velocities to within
+`1e-6` and preserve the preceding control interval's mean ground forces,
+contact flags, and action history. When switching to the original P1a
+decoder, the prior motor target is projected into that decoder's limits.
+The branch resets the simulator's internal solver state. The unbroken
+imitation run measures the same window with its original solver history.
+The two imitation replays gave the same outcome on all four states.
+A strict save holds upright on foot support for the final second without
+non-foot contact or crossing a training failure limit.
+
+| Imitation fit | Eligible states | Continued imitation | Frozen P1a | Step-bank PPO |
+|---|---:|---:|---:|---:|
+| Initial | 3 | 0/3 | 0/3 | 0/3 |
+| Refit | 1 | 0/1 | 1/1 | 1/1 |
+
+Both stabilizing controllers held from the refit's Walking frame 12
+handoff after its left foot carried load. That branch began 0.783 seconds
+after takeover. A live switch to step-bank PPO matched the archived
+positions and velocities exactly and held after 1.783 seconds, with no
+simulator reset at the switch. The three earlier-model states came from
+a nominal left kick and Walking frames 6 and 23.
+
+On those three states, eight rounds of 32 motor corrections per state
+on GPU produced zero strict saves. The corrections act on the wide
+leg and chest targets for 0.6 seconds over the frozen P1a outputs,
+with the existing torque caps. CPU replay of the five finalists per
+state produced seven settled landings and eight timeouts. All crossed
+a training failure limit. These trials test a specific correction
+budget and timing. The pilot supplies one post-step state with a
+verified upright hold for future imitation data.
+
+```powershell
+python -m physical_actors.eval.handoff_post_step --step-bank build/recovery/motor-step-training-v1.json --learner build/recovery/step-imitation-seed-43/model_0.pt --learner build/recovery/step-imitation-seed-43/model_1.pt --parent build/p1a/seed-0/model_149.pt --ppo build/recovery/p1a-step-bank-seed-43/model_99.pt --output build/recovery/post-step-diagnostic.json
+```

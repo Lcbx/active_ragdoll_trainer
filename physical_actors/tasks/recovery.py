@@ -10,6 +10,7 @@ VALIDATION_TICKS = 16
 EPISODE_SECONDS = 4.0
 SUPPORT_BW = 0.1
 STEP_TRAINING_PANEL = "motor_verified_step_training_v1"
+MOTOR_DEVELOPMENT_PANEL = "motor_action_recovery_train_v1"
 RESET_WEIGHTS = {"quiet": 0.25, "kick": 0.30, "action_pose": 0.30, "single_support": 0.15}
 STEP_RESET_WEIGHTS = {"quiet": 0.25, "kick": 0.20, "action_pose": 0.20, "single_support": 0.10, "step": 0.25}
 REWARD_WEIGHTS = {"upright_support": 0.6, "settling_progress": 0.6, "hold": 1.5, "pose": 0.15,

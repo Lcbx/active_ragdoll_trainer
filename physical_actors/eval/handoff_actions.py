@@ -5,12 +5,15 @@ from itertools import groupby, product
 import json
 from pathlib import Path
 
+from physical_actors.actors.humanoid.amp import AMP_RIG
 from physical_actors.eval.fall import reset_fall
 from physical_actors.eval.standing import standing_session
+from physical_actors.tasks.recovery import MOTOR_DEVELOPMENT_PANEL, SUPPORT_BW, TRAIN_TICKS, training_pools
 
 
 PANEL = "held_out_motor_actions_v1"
 SEED = 4_520_000
+AMP_TEST_SEED = 4_521_000
 SETTLE_STEPS = 12
 RAMP_STEPS = 40
 # Right-side prototypes. Mirroring negates rotations around Y and Z.
@@ -22,6 +25,17 @@ ACTION_OFFSETS = {
     "single_support_transition": {"chest_y": 0.23, "thigh_r_y": 0.12, "foot_r_y": -0.11,
                                   "thigh_l_x": 0.35, "shin_l_x": -0.65, "foot_l_x": 0.29,
                                   "upper_arm_l_x": -0.36, "upper_arm_r_x": 0.36},
+}
+AMP_TEST_OFFSETS = {
+    "cross_body_reach": {"chest_z": 0.40, "chest_x": -0.30, "chest_y": -0.24,
+                         "upper_arm_r_x": 0.75, "upper_arm_r_z": -0.32, "lower_arm_r_x": 0.54,
+                         "thigh_l_y": 0.20, "thigh_r_x": -0.18},
+    "lateral_weight_shift": {"chest_y": 0.30, "thigh_r_y": -0.29, "foot_r_y": 0.19,
+                             "thigh_l_y": 0.27, "shin_l_x": -0.39, "foot_l_x": 0.24,
+                             "upper_arm_l_y": 0.36, "upper_arm_r_y": -0.22},
+    "staggered_pivot": {"chest_z": -0.46, "thigh_l_x": -0.32, "thigh_l_z": -0.20,
+                        "thigh_r_x": 0.39, "thigh_r_z": 0.35, "shin_r_x": -0.56,
+                        "foot_r_x": 0.20, "upper_arm_l_x": 0.37, "upper_arm_r_x": -0.44},
 }
 
 
@@ -36,13 +50,17 @@ def mirrored(offsets):
     return result
 
 
-def action_cases():
+def action_cases(drive_times=(24, 40), *, passive_times=(2, 8), prototypes=ACTION_OFFSETS):
     cases = []
-    for ticks, passive, family, side in product((24, 40), (2, 8), ACTION_OFFSETS, ("right", "left")):
-        offsets = ACTION_OFFSETS[family]
+    for ticks, passive, family, side in product(drive_times, passive_times, prototypes, ("right", "left")):
+        offsets = prototypes[family]
         cases.append(dict(family=family, side=side, drive_steps=ticks, passive_steps=passive,
                           target_offsets_rad=dict(offsets) if side == "right" else mirrored(offsets)))
     return cases
+
+
+def amp_test_cases():
+    return action_cases((22, 42), passive_times=(10, 14), prototypes=AMP_TEST_OFFSETS)
 
 
 def action_batches(cases):
@@ -84,46 +102,100 @@ def panel_identity(env, versions, backend):
                 solver_substeps=env.contract["solver_substeps"], joints=[j["name"] for j in env.contract["joints"]])
 
 
-def freeze(backend):
+def _record_handoffs(env, batch, *, drive=False):
     import torch
 
-    cases = action_cases()
+    poses = env.reset_qpos.expand(len(batch), -1)
+    kicks = poses.new_tensor([row.get("kick_world_delta_v_mps", (0, 0, 0)) for row in batch])
+    reset_fall(env, poses, kicks, 1)
+    if drive:
+        prefix(env, batch, 1, settle_steps=SETTLE_STEPS, ramp_steps=RAMP_STEPS)
+    elif all(row["family"] == "quiet" for row in batch):
+        env.robot.control_dofs_position(env.neutral.expand(len(batch), -1), env.dofs)
+        for _ in range(SETTLE_STEPS):
+            env.scene.step()
+        env.robot.control_dofs_force(torch.zeros((len(batch), env.num_actions), device=env.device), env.dofs)
+    for _ in range(batch[0]["passive_steps"]):
+        env.scene.step()
+    qpos, velocity = env.robot.get_qpos(), env.robot.get_dofs_velocity()
+    hinges = qpos[:, env.joint_qpos]
+    if (not qpos.isfinite().all() or not velocity.isfinite().all()
+            or ((hinges < env.low - 1e-4) | (hinges > env.high + 1e-4)).any()):
+        raise RuntimeError(f"invalid handoff after {batch[0]['passive_steps']} passive ticks")
+    loads = env._ground_forces()[:, env.feet, 2].clamp_min(0) / env.weight_n
+    for row, start, kick, pose, speed, load in zip(
+            batch, poses.tolist(), kicks.tolist(), qpos.tolist(), velocity.tolist(), loads.tolist(), strict=True):
+        row.update(reset_qpos=start, kick_world_delta_v_mps=kick,
+                   handoff_qpos=pose, handoff_dof_velocity=speed, handoff_foot_load_bw=load)
+
+
+def freeze(backend, *, rig=AMP_RIG):
+    import torch
+
+    cases, seed = (amp_test_cases(), AMP_TEST_SEED) if rig == AMP_RIG else (action_cases(), SEED)
     batches = list(action_batches(cases))
     count = len(batches[0])
-    trials = [(SEED + i, 0.0) for i in range(count)]
+    trials = [(seed + i, 0.0) for i in range(count)]
     with standing_session(trials, checkpoint=None, ankle_feedback=False, episode_seconds=4.0, backend=backend,
-                          scenario="nominal", batch_dofs_info=True) as (env, _, _, versions, _):
+                          scenario="nominal", batch_dofs_info=True, rig=rig) as (env, _, _, versions, _):
         if env.contract["solver_substeps"] != 1:
             raise ValueError("action handoffs require one solver substep")
         with torch.inference_mode():
-            poses = env.reset_qpos.expand(count, -1)
             for batch in batches:
-                reset_fall(env, poses, poses.new_zeros((count, 3)), 1)
-                prefix(env, batch, 1, settle_steps=SETTLE_STEPS, ramp_steps=RAMP_STEPS)
-                for _ in range(batch[0]["passive_steps"]):
-                    env.scene.step()
-                qpos, velocity = env.robot.get_qpos(), env.robot.get_dofs_velocity()
-                hinges = qpos[:, env.joint_qpos]
-                if (not qpos.isfinite().all() or not velocity.isfinite().all()
-                        or ((hinges < env.low - 1e-4) | (hinges > env.high + 1e-4)).any()):
-                    raise RuntimeError(f"invalid action handoff at {batch[0]['drive_steps']} drive ticks")
-                loads = env._ground_forces()[:, env.feet, 2].clamp_min(0) / env.weight_n
-                for row, start, pose, speed, load in zip(
-                        batch, poses.tolist(), qpos.tolist(), velocity.tolist(), loads.tolist(), strict=True):
-                    row.update(reset_qpos=start, kick_world_delta_v_mps=[0.0, 0.0, 0.0],
-                               handoff_qpos=pose, handoff_dof_velocity=speed, handoff_foot_load_bw=load)
-        return dict(panel=PANEL, seed=SEED, split="test", settle_steps=SETTLE_STEPS, ramp_steps=RAMP_STEPS,
+                _record_handoffs(env, batch, drive=True)
+        return dict(panel=PANEL, seed=seed, split="test", settle_steps=SETTLE_STEPS, ramp_steps=RAMP_STEPS,
                     cases=cases, **panel_identity(env, versions, backend))
+
+
+def freeze_training(backend):
+    """Generate an AMP training bank without the v0 skeleton or clip poses."""
+    import torch
+
+    seed = SEED - 1000
+    driven = action_cases((28, 36))
+    cases = []
+    count = len(next(action_batches(driven)))
+    trials = [(seed + i, 0.0) for i in range(count)]
+    with standing_session(trials, checkpoint=None, ankle_feedback=False, episode_seconds=4.0, backend=backend,
+                          scenario="nominal", rig=AMP_RIG) as (env, _, _, versions, _):
+        with torch.inference_mode():
+            for passive in TRAIN_TICKS:
+                # Sample the cardinal directions and a mirrored pair of forward diagonals.
+                for magnitude in (0.18, 0.28, 0.38, 0.48):
+                    diagonal = magnitude / 2**0.5
+                    kicks = ((magnitude, 0, 0), (-magnitude, 0, 0), (0, magnitude, 0),
+                             (0, -magnitude, 0), (diagonal, diagonal, 0), (-diagonal, diagonal, 0))
+                    batch = [dict(family="off_balance", passive_steps=passive, kick_world_delta_v_mps=kick)
+                             for kick in kicks]
+                    _record_handoffs(env, batch)
+                    cases.extend(batch)
+                quiet = [dict(family="quiet", passive_steps=passive) for _ in trials]
+                _record_handoffs(env, quiet)
+                cases.append(quiet[0])
+            for batch in action_batches(driven):
+                _record_handoffs(env, batch, drive=True)
+                for row in batch:
+                    row.update(action_family=row["family"], family="action_pose",
+                               handoff_loaded_feet=sum(load >= SUPPORT_BW for load in row["handoff_foot_load_bw"]))
+                cases.extend(batch)
+        training_pools(cases)
+        return dict(panel=MOTOR_DEVELOPMENT_PANEL, split="train", seed=seed, settle_steps=SETTLE_STEPS,
+                    ramp_steps=RAMP_STEPS, feet=env.contract["semantics"]["feet"], cases=cases,
+                    **panel_identity(env, versions, backend))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--rig", choices=(AMP_RIG, "humanoid_v0"), default=AMP_RIG)
+    parser.add_argument("--training", action="store_true", help="Generate the MimicKit AMP recovery training starts")
     args = parser.parse_args()
+    if args.training and args.rig != AMP_RIG:
+        parser.error("--training requires the MimicKit AMP rig")
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
-    panel = freeze(args.backend)
+    panel = freeze_training(args.backend) if args.training else freeze(args.backend, rig=args.rig)
     encoded = json.dumps(panel, indent=2, allow_nan=False)
     with args.output.open("x", encoding="utf-8") as stream:
         stream.write(encoded + "\n")

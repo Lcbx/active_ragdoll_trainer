@@ -21,13 +21,13 @@ def genesis_session(backend, *, seed=None):
 
 
 @contextmanager
-def humanoid_mjcf():
+def humanoid_mjcf(rig="humanoid_v0"):
     with TemporaryDirectory(prefix="physical-actor-rig-") as directory:
-        metadata = write_rig(directory)
+        metadata = write_rig(directory, rig)
         yield Path(directory) / "humanoid.xml", metadata
 
 
-def build_grounded_humanoid(num_envs, sim_options, rigid_options, *, viewer_options=None):
+def build_grounded_humanoid(num_envs, sim_options, rigid_options, *, viewer_options=None, rig="humanoid_v0"):
     import genesis as gs
 
     scene = gs.Scene(
@@ -36,7 +36,7 @@ def build_grounded_humanoid(num_envs, sim_options, rigid_options, *, viewer_opti
         vis_options=gs.options.VisOptions(debug=True) if viewer_options is not None else None,
     )
     ground = scene.add_entity(gs.morphs.Plane())
-    with humanoid_mjcf() as (mjcf, metadata):
+    with humanoid_mjcf(rig) as (mjcf, metadata):
         rig_hash = file_sha256(mjcf)
         robot = scene.add_entity(gs.morphs.MJCF(file=str(mjcf)))
         scene.build(n_envs=num_envs)

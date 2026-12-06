@@ -1,4 +1,5 @@
 from copy import deepcopy
+from hashlib import sha256
 import json
 from math import ceil
 import os
@@ -6,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from physical_actors.actors.humanoid.amp import AMP_RIG
+from physical_actors.checkpoints import encode_contract
 from physical_actors.eval.standing import (
     FOOT_POSITION_COLUMNS, METRICS, TRACE_COLUMNS, _rollout, _sampled_policy, check_contract, scenarios,
 )
@@ -110,6 +113,23 @@ def test_evaluation_can_change_batch_size_and_duration_but_not_joint_order():
     current["task"].update(num_envs=1000, episode_seconds=10)
     check_contract(current, recorded)
     current["joints"].reverse()
+    with pytest.raises(ValueError, match="checkpoint"):
+        check_contract(current, recorded)
+
+
+def test_amp_contract_accepts_early_directional_checkpoints():
+    current = {
+        "actor": AMP_RIG,
+        "action": {"mode": "directional_offset_from_neutral", "positive_scale_rad": [0.4]},
+        "task": {"num_envs": 64, "episode_seconds": 10, "directional_action_scale": True},
+    }
+    recorded = deepcopy(current)
+    recorded["task"]["directional_action_scale"] = False
+    check_contract(current, recorded)
+    assert _resume_contract_hashes(current, add_settling_reward=False) == {
+        sha256(encode_contract(item)).hexdigest() for item in (current, recorded)
+    }
+    recorded["action"]["positive_scale_rad"] = [0.2]
     with pytest.raises(ValueError, match="checkpoint"):
         check_contract(current, recorded)
 

@@ -72,6 +72,7 @@ class StandingConfig:
     forward_commands: bool = False
     step_and_stop: bool = False
     two_step: bool = False
+    rig: str = "humanoid_v0"
 
     def episode_timing(self):
         if self.decimation < 1 or any(

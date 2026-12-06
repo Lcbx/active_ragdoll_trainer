@@ -15,8 +15,11 @@ scripted steps, root assistance, or advance disturbance information.
 
 ## Results so far
 
-The [humanoid README](physical_actors/actors/humanoid/README.md) holds
-the experiment history, commands, and setup details.
+Fresh standing training uses the MimicKit AMP humanoid in Genesis. It has
+28 hinges with ankle yaw and separate hand contact bodies. Start a fresh
+checkpoint lineage and generate handoff states on this rig. The experiments
+below used the earlier provisional rig. See the [humanoid README](physical_actors/actors/humanoid/README.md#mimickit-amp-humanoid)
+for the asset source, training commands, and migration details.
 
 - **Rig and training.** The provisional 13-body, 26-hinge rig runs in
   Genesis with batched RSL-RL PPO and deterministic replay. Joint-response,
@@ -153,12 +156,31 @@ upright hold on the later panel and no stepping recovery on the 21
 training starts. Step-bank PPO remains the upright-recovery reference.
 [Step imitation pilot](physical_actors/actors/humanoid/README.md#moving-handoff-imitation-of-verified-steps)
 
-Next, check whether a stabilizing controller can complete the recovery
-from learner states after touchdown and load transfer. Use training-only
-handoffs to gather those states and test short motor corrections where
-the standing controller cannot settle. Train from successful post-step
-rollouts before widening the reset curriculum. Reserve the independent
-action panel for confirmation.
+The post-step diagnostic found four eligible learner states on the
+training bank. From the refit's Walking frame 12 state, frozen P1a and
+step-bank PPO finished upright, while imitation timed out. The other
+three states had no strict save in the paired trials or the bounded
+motor search.
+[Post-step stabilization](physical_actors/actors/humanoid/README.md#post-step-stabilization-on-learner-states)
+
+On the MimicKit rig, establish quiet standing and verify a motor-driven
+step-to-hold from fresh training starts. Record actual loaded contact
+points, target bounds, torque saturation, and swing clearance. Check
+heel and toe loading and crossing-step self-contact before changing
+the colliders or gains. Keep the floor at effective friction 1.0.
+
+Train from verified swing, touchdown, and early load-transfer states
+alongside full kick episodes and quiet controls. Begin with forward
+and lateral kicks, then add backward and diagonal kicks and moving
+action poses. Measure center-of-mass velocity relative to the loaded
+feet and test progress toward stable support after touchdown. Use
+contact-point slip so a foot rolling around a planted heel can still
+earn a successful recovery. Keep the same network widths for the
+first pilot. Use longer passive handoffs for validation. Reserve the
+24-start AMP action panel for confirmation after checkpoint selection.
+Its action targets, motor-drive durations, and takeover times are distinct
+from the training bank.
+[AMP confirmation commands](physical_actors/actors/humanoid/README.md#mimickit-amp-humanoid)
 
 Warm-start PPO from P1a with the current network. Mix quiet starts with
 recoverable kicks and moving handoffs near the measured boundary.

@@ -3,6 +3,7 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("tensordict")
 
+from physical_actors.eval.handoff_post_step import load_boundary
 from physical_actors.train.recovery_imitation import target_actions
 
 
@@ -22,3 +23,10 @@ def test_target_actions_reproduce_asymmetric_wide_targets_and_plateaus():
     torch.testing.assert_close(bounded(recovered), bounded(original), atol=2e-6, rtol=0)
     with pytest.raises(AssertionError):
         target_actions(bounded, torch.tensor([0.3]))
+
+
+@pytest.mark.parametrize(("first_load_tick", "expected_boundary"), [(10, 11), (11, 11), (12, 12)])
+def test_post_step_switch_waits_for_the_full_load_window(first_load_tick, expected_boundary):
+    dt = 1 / 120
+    step = {"touchdown_s": 5 * dt, "load_start_s": first_load_tick * dt}
+    assert load_boundary(step, dt, decimation=2) == expected_boundary

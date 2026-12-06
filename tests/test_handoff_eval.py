@@ -2,8 +2,10 @@ import numpy as np
 import pytest
 
 from physical_actors.eval.handoff import development_cases, frozen_state_error, load_bearing_steps, score_motion
-from physical_actors.eval.handoff_actions import action_batches, action_cases, mirrored
-from physical_actors.tasks.recovery import STEP_TRAINING_PANEL, VALIDATION_TICKS, step_training_cases, training_pools
+from physical_actors.eval.handoff_actions import action_batches, action_cases, amp_test_cases, mirrored
+from physical_actors.tasks.recovery import (
+    STEP_TRAINING_PANEL, TRAIN_TICKS, VALIDATION_TICKS, step_training_cases, training_pools,
+)
 
 
 def test_handoff_step_requires_post_takeover_placement_and_sustained_load():
@@ -95,6 +97,21 @@ def test_held_out_panel_mirrors_actions_and_batches_equal_takeover_times():
     assert mirrored({"chest_z": 0.4, "thigh_l_y": 0.3, "upper_arm_r_x": 0.2}) == {
         "chest_z": -0.4, "thigh_r_y": -0.3, "upper_arm_l_x": 0.2,
     }
+
+
+def test_amp_confirmation_uses_independent_actions_and_takeover_times():
+    cases = amp_test_cases()
+    training = action_cases((28, 36))
+    assert len(cases) == 24
+    assert {row["passive_steps"] for row in cases}.isdisjoint((*TRAIN_TICKS, VALIDATION_TICKS))
+    assert {row["drive_steps"] for row in cases}.isdisjoint(row["drive_steps"] for row in training)
+    assert {tuple(sorted(row["target_offsets_rad"].items())) for row in cases}.isdisjoint(
+        tuple(sorted(row["target_offsets_rad"].items())) for row in training
+    )
+    for batch in action_batches(cases):
+        assert len(batch) == 6
+        for right, left in zip(batch[::2], batch[1::2], strict=True):
+            assert left["target_offsets_rad"] == mirrored(right["target_offsets_rad"])
 
 
 @pytest.mark.parametrize("actual", (None, [np.nan, 0.5], [0.0], [0.001, 0.5]))

@@ -2,17 +2,18 @@
 
 import argparse
 import json
-from .genesis import build_grounded_humanoid, genesis_session, motor_dofs, set_motor_parameters
+from .amp import AMP_RIG
+from .genesis import build_grounded_humanoid, genesis_session, joint_qpos_indices, motor_dofs, set_motor_parameters
 
 
-def run(*, backend="cpu", steps=60):
+def run(*, backend="cpu", steps=60, rig=AMP_RIG):
     import torch
 
     if steps < 1:
         raise ValueError("steps must be positive")
     with genesis_session(backend) as gs:
         scene, _, robot, metadata, _ = build_grounded_humanoid(
-            2, gs.options.SimOptions(dt=1 / 120), gs.options.RigidOptions(enable_self_collision=True)
+            2, gs.options.SimOptions(dt=1 / 120), gs.options.RigidOptions(enable_self_collision=True), rig=rig
         )
         joints = metadata["joints"]
         indices = motor_dofs(robot, joints)
@@ -22,8 +23,10 @@ def run(*, backend="cpu", steps=60):
         set_motor_parameters(robot, indices, kp, kd, caps)
         initial = robot.get_qpos().clone()
         target = torch.tensor([joint["neutral"] for joint in joints], device=gs.device).repeat(2, 1)
-        target[0, 0] = -0.3
-        target[1, 0] = 0.3
+        initial[:, joint_qpos_indices(robot, joints)] = target
+        robot.set_qpos(initial, zero_velocity=True)
+        target[0, 0] -= 0.3
+        target[1, 0] += 0.3
         robot.control_dofs_position(target, indices)
         peak_ratio = 0.0
         for _ in range(steps):
@@ -58,7 +61,7 @@ def run(*, backend="cpu", steps=60):
         actual_force = robot.get_dofs_control_force(indices)
         if not torch.allclose(actual_force, expected_force, atol=1e-3, rtol=1e-4):
             raise RuntimeError("motor control after subset reset does not match expected targets")
-        return {"requested_backend": backend, "backend": gs.backend.name, "physics_steps": steps, "num_envs": 2, "joints": len(joints),
+        return {"rig": rig, "requested_backend": backend, "backend": gs.backend.name, "physics_steps": steps, "num_envs": 2, "joints": len(joints),
                 "reset_verification_steps": 1,
                 "peak_motor_cap_ratio": peak_ratio, "final_root_height": before[:, 2].tolist(),
                 "geometry_links": {geom.idx: geom.link.name for geom in robot.geoms},
@@ -69,8 +72,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--steps", type=int, default=60)
+    parser.add_argument("--rig", choices=(AMP_RIG, "humanoid_v0"), default=AMP_RIG)
     args = parser.parse_args()
-    print(json.dumps(run(backend=args.backend, steps=args.steps), indent=2))
+    print(json.dumps(run(backend=args.backend, steps=args.steps, rig=args.rig), indent=2))
 
 
 if __name__ == "__main__":

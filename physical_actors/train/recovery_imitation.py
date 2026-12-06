@@ -51,14 +51,26 @@ def restore(env, rows, trials):
     torch.testing.assert_close(env.robot.get_dofs_velocity()[:len(rows)], velocity, rtol=0, atol=1e-6)
     forces = qpos.new_zeros((env.num_envs, env.n_links, 3))
     forces[ids[:, None], env.feet, 2] = foot_loads * env.weight_n
-    return forces
+    return forces, forces[..., 2] > env.cfg.contact_threshold_n
+
+
+def score_replay(env, motion, loads, speeds):
+    scores = [score_motion([arr[:, i] for arr in motion], loads[:, i], speeds[:, i], 1,
+                           env.cfg.physics_dt, env.feet, env.nonfeet) for i in range(loads.shape[1])]
+    for score in scores:
+        for step in score["load_bearing_steps"]:
+            step["foot"] = env.links.names[env.feet[step["foot"]]]
+    return scores
 
 
 @torch.no_grad()
-def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learner_labels=False):
+def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learner_labels=False,
+            initialize=restore, observe_control=None, observe_trace=None, decode=None, adjust_targets=None,
+            seconds=EPISODE_SECONDS):
     count = len(rows)
-    forces = restore(env, rows, trials)
-    contact = forces[..., 2] > env.cfg.contact_threshold_n
+    forces, contact = initialize(env, rows, trials)
+    if decode is None:
+        decode = env._position_targets
     parent_previous = torch.zeros_like(env.previous_action[:count])
     up_limit = cos(radians(FAILURE_LIMITS["torso_tilt_deg"]))
     failed = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
@@ -82,9 +94,10 @@ def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learn
         return up
 
     measure(forces)
-    dt = env.cfg.physics_dt
-    for step in range(round(EPISODE_SECONDS / env.dt)):
+    for step in range(round(seconds / env.dt)):
         obs = env._observations(forces / (env.cfg.decimation if step else 1), contact)
+        if observe_control is not None:
+            observe_control(step, frames, forces / (env.cfg.decimation if step else 1), contact, failed)
         if teacher is not None:
             student_obs = obs["actor"].clone()
             quiet_actions = quiet_teacher(obs[count:])
@@ -109,9 +122,11 @@ def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learn
             raise RuntimeError("nonfinite action during imitation replay")
         actions = actions.clamp(-1, 1)
         env.previous_action.copy_(actions)
-        position_targets = env._position_targets(actions)
+        position_targets = decode(actions)
         if teacher is not None and not learner_labels:
             position_targets[:count] = targets
+        if adjust_targets is not None:
+            position_targets = adjust_targets(step, position_targets)
         env.robot.control_dofs_position(position_targets, env.dofs)
         forces.zero_()
         contact.zero_()
@@ -127,11 +142,11 @@ def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learn
     *motion, loads, speeds = map(np.stack, zip(*frames, strict=True))
     if not all(np.isfinite(trace).all() for trace in (*motion, loads, speeds)):
         raise RuntimeError("nonfinite state during imitation replay")
-    scores = [score_motion([arr[:, i] for arr in motion], loads[:, i], speeds[:, i], 1, dt, env.feet, env.nonfeet)
-              | {"crossed_training_failure_limit": bool(failed[i])} for i in range(env.num_envs)]
-    for score in scores:
-        for step in score["load_bearing_steps"]:
-            step["foot"] = env.links.names[env.feet[step["foot"]]]
+    if observe_trace is not None:
+        observe_trace(motion, loads, speeds)
+    scores = score_replay(env, motion, loads, speeds)
+    for score, crossed in zip(scores, failed.tolist(), strict=True):
+        score["crossed_training_failure_limit"] = crossed
     pools = [tuple(torch.cat(parts) for parts in zip(*pool)) if pool else None for pool in examples]
     return scores, pools
 

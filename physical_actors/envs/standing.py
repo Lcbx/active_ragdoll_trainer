@@ -1,6 +1,6 @@
 """Batched Genesis humanoid with the RSL-RL 6 VecEnv interface."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from math import ceil, isfinite, pi, radians
 from random import Random
 
@@ -10,6 +10,7 @@ from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 import torch
 
+from physical_actors.actors.humanoid.amp import AMP_RIG
 from physical_actors.actors.humanoid.genesis import (
     HumanoidLinks, build_grounded_humanoid, joint_qpos_indices, motor_dofs, set_motor_parameters,
 )
@@ -50,6 +51,8 @@ class StandingEnv(VecEnv):
                  trial_seeds=None, trial_count=None, viewer_options=None, observation_noise_trial=None,
                  batch_dofs_info=False, actor_link_contacts=False, recovery_observations=False,
                  limb_observations=False, wide_leg_targets=False):
+        if cfg.rig == AMP_RIG and not cfg.directional_action_scale:
+            cfg = replace(cfg, directional_action_scale=True)
         if cfg.num_envs < 1 or not isfinite(cfg.illegal_contact_seconds) or cfg.illegal_contact_seconds <= 0:
             raise ValueError("positive batch size, timing and decimation are required")
         self.dt, self.max_episode_length = cfg.episode_timing()
@@ -94,7 +97,7 @@ class StandingEnv(VecEnv):
             cfg.num_envs, sim, gs.options.RigidOptions(
                 enable_self_collision=True, batch_dofs_info=cfg.domain_randomization or batch_dofs_info,
                 batch_links_info=cfg.domain_randomization,
-            ), viewer_options=viewer_options,
+            ), viewer_options=viewer_options, rig=cfg.rig,
         )
 
         joints = metadata["joints"]
@@ -115,9 +118,19 @@ class StandingEnv(VecEnv):
             return torch.tensor([joint[key] for joint in joints], device=self.device)
 
         self.neutral = joint_values("neutral")
-        bodies = {body.name: body for body in humanoid_v0()}
-        self.foot_offsets = self.neutral.new_tensor([bodies[name].offset for name in semantics["feet"]])
-        self.foot_half_extents = self.neutral.new_tensor([bodies[name].size for name in semantics["feet"]])
+        if "soles" in metadata:
+            soles = metadata["soles"]
+            forearm_tips = metadata["forearm_tips"]
+        else:
+            bodies = {body.name: body for body in humanoid_v0()}
+            soles = {name: (bodies[name].offset, bodies[name].size) for name in semantics["feet"]}
+            forearm_tips = {}
+            for name in ("lower_arm_l", "lower_arm_r"):
+                body = bodies[name]
+                x, y, z = body.offset
+                forearm_tips[name] = x, y, z - body.size[1]
+        self.foot_offsets = self.neutral.new_tensor([soles[name][0] for name in semantics["feet"]])
+        self.foot_half_extents = self.neutral.new_tensor([soles[name][1] for name in semantics["feet"]])
         self.action_scale = joint_values("action_scale")
         self.low, self.high = joint_values("limits").unbind(dim=1)
         self.caps = joint_values("torque_cap")
@@ -128,6 +141,8 @@ class StandingEnv(VecEnv):
             raise ValueError("joint limit margin must leave every neutral target reachable")
         action = {"mode": "offset_from_neutral", "clip": 1.0, "margin_rad": cfg.action_margin_rad}
         task = asdict(cfg)
+        if cfg.rig == "humanoid_v0":
+            del task["rig"]
         for option in ("perturbed_starts", "observation_noise", "domain_randomization", "nominal_start_fraction",
                        "push_schedule", "forward_commands", "step_and_stop", "two_step"):
             if not task[option]:
@@ -231,7 +246,7 @@ class StandingEnv(VecEnv):
                         else locomotion.STANDING_COMMAND_OBSERVATION)
         self.command_observation = command_term[0]
         self.contract = {
-            "contract_version": 1, "actor": "humanoid_v0", "mjcf_sha256": rig_hash,
+            "contract_version": 1, "actor": cfg.rig, "mjcf_sha256": rig_hash,
             "frame": metadata["frame"], "physics_dt": cfg.physics_dt,
             "decimation": cfg.decimation, "solver_substeps": sim.substeps,
             "joints": joints, "links": self.links.names, "semantics": semantics,
@@ -268,14 +283,11 @@ class StandingEnv(VecEnv):
             ]
         self.limb_observations = limb_observations
         if limb_observations:
-            forearms = [bodies[name] for name in ("lower_arm_l", "lower_arm_r")]
-            names = [*semantics["feet"], *(body.name for body in forearms)]
+            forearms = ("lower_arm_l", "lower_arm_r")
+            names = [*semantics["feet"], *forearms]
             self.limb_links = [self.robot.get_link(name).idx_local for name in names]
-            offsets = [bodies[name].offset for name in semantics["feet"]]
-            # The distal end of the forearm capsule's centerline.
-            for body in forearms:
-                x, y, z = body.offset
-                offsets.append((x, y, z - body.size[1]))
+            offsets = [*(soles[name][0] for name in semantics["feet"]),
+                       *(forearm_tips[name] for name in forearms)]
             self.limb_offsets = self.neutral.new_tensor(offsets)
             self.limb_heading_axes = self.neutral.new_tensor([[1., 0., 0.], [0., 1., 0.]])
             self.contract["obs_limbs"] = {

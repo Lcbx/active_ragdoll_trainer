@@ -6,7 +6,8 @@ anatomical directions, ground contacts, or performance under gravity.
 
 import argparse
 import json
-from .genesis import genesis_session, humanoid_mjcf, motor_dofs, set_motor_parameters
+from .amp import AMP_RIG
+from .genesis import genesis_session, humanoid_mjcf, joint_qpos_indices, motor_dofs, set_motor_parameters
 
 
 def probe_targets(joints, magnitude, margin=0.02):
@@ -45,12 +46,12 @@ def settling_times(samples, dt, tolerance=0.05):
     return [(step + 1) * dt if step < len(samples) else None for step in last_outside]
 
 
-def run(*, backend="cpu", steps=60, magnitude=0.2, kd_scale=1.0):
+def run(*, backend="cpu", steps=60, magnitude=0.2, kd_scale=1.0, rig=AMP_RIG):
     import torch
 
     if steps < 1 or not 0 < kd_scale < float("inf"):
         raise ValueError("steps and kd_scale must be positive and finite")
-    with genesis_session(backend) as gs, humanoid_mjcf() as (mjcf, metadata):
+    with genesis_session(backend) as gs, humanoid_mjcf(rig) as (mjcf, metadata):
         joints = metadata["joints"]
         offsets = probe_targets(joints, magnitude)
         scene = gs.Scene(sim_options=gs.options.SimOptions(dt=1 / 120, gravity=(0, 0, 0)),
@@ -64,6 +65,9 @@ def run(*, backend="cpu", steps=60, magnitude=0.2, kd_scale=1.0):
         caps = torch.tensor([joint["torque_cap"] for joint in joints], device=gs.device)
         set_motor_parameters(robot, indices, kp, kd, caps)
         target = neutral.repeat(2 * len(joints), 1)
+        initial = robot.get_qpos().clone()
+        initial[:, joint_qpos_indices(robot, joints)] = target
+        robot.set_qpos(initial, zero_velocity=True)
         rows = torch.arange(2 * len(joints), device=gs.device)
         columns = rows // 2
         requested = torch.tensor(offsets, device=gs.device).flatten()
@@ -87,7 +91,7 @@ def run(*, backend="cpu", steps=60, magnitude=0.2, kd_scale=1.0):
         final = progress.tolist()
         peak = peak_progress.tolist()
         settled = settling_times(torch.stack(samples).tolist(), 1 / 120)
-        return {"requested_backend": backend, "backend": gs.backend.name, "physics_steps": steps, "dt": 1 / 120,
+        return {"rig": rig, "requested_backend": backend, "backend": gs.backend.name, "physics_steps": steps, "dt": 1 / 120,
                 "kd_scale": kd_scale, "settling_tolerance_fraction": 0.05,
                 "conditions": "zero gravity, no ground or self-collision, free root",
                 "peak_motor_cap_ratio": peak_cap_ratio,
@@ -104,9 +108,10 @@ def main():
     parser.add_argument("--steps", type=int, default=60)
     parser.add_argument("--magnitude", type=float, default=0.2)
     parser.add_argument("--kd-scale", type=float, default=1.0)
+    parser.add_argument("--rig", choices=(AMP_RIG, "humanoid_v0"), default=AMP_RIG)
     args = parser.parse_args()
     print(json.dumps(run(backend=args.backend, steps=args.steps, magnitude=args.magnitude,
-                         kd_scale=args.kd_scale), indent=2))
+                         kd_scale=args.kd_scale, rig=args.rig), indent=2))
 
 
 if __name__ == "__main__":

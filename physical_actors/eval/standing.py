@@ -11,6 +11,7 @@ from pathlib import Path
 from random import Random
 from statistics import mean
 
+from physical_actors.actors.humanoid.amp import AMP_RIG
 from physical_actors.checkpoints import Checkpoint, load_checkpoint
 from physical_actors.envs.disturbance import apply_link_forces
 from physical_actors.eval.outcomes import FELL, OUTCOME_NAMES, SURVIVED, finish_replay, outcome_codes
@@ -65,6 +66,11 @@ def check_contract(current, recorded, *, scenario_override=False):
     """Allow evaluation batch changes and explicit standing scenario overrides."""
     def comparable(contract):
         contract = json.loads(json.dumps(contract))
+        if (contract.get("actor") == AMP_RIG
+                and contract["action"]["mode"] == "directional_offset_from_neutral"
+                and contract["task"].get("directional_action_scale") is False):
+            # Early AMP checkpoints recorded the flag even though the rig always used directional scaling.
+            contract["task"]["directional_action_scale"] = True
         for field in ("num_envs", "episode_seconds"):
             del contract["task"][field]
         # Evaluation owns its disturbance schedule.
@@ -332,13 +338,13 @@ def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_p
 def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, backend, scenario, viewer_options=None,
                      start_stage=None, observation_noise_trial=None, allow_fall_policy=False,
                      batch_dofs_info=False, training_settings=False, recovery_observations=False,
-                     limb_observations=False):
+                     limb_observations=False, rig="humanoid_v0"):
     """Open the same policy and simulator for live playback and batched evaluation."""
     import genesis as gs
     from physical_actors.envs.standing import StandingEnv
 
     versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
-    cfg = StandingConfig()
+    cfg = StandingConfig(rig=rig)
     if checkpoint is not None:
         loaded = checkpoint if isinstance(checkpoint, Checkpoint) else load_checkpoint(checkpoint)
         recovery_observations |= "obs_recovery" in loaded.contract

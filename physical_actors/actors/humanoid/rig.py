@@ -103,17 +103,24 @@ def export_mjcf(bodies):
     return ET.tostring(root, encoding="unicode"), joints
 
 
-def write_rig(directory):
+def write_rig(directory, rig="humanoid_v0"):
     """Write MJCF and its matching ordered metadata into an output directory."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    bodies = humanoid_v0()
-    xml, joints = export_mjcf(bodies)
-    (directory / "humanoid.xml").write_text(xml + "\n", encoding="utf-8")
-    metadata = {"version": 0, "frame": "+Z up, +Y forward, +X right", "mass_kg": sum(body.mass for body in bodies),
+    from .amp import AMP_RIG, amp_mjcf
+
+    if rig == AMP_RIG:
+        xml, metadata = amp_mjcf()
+    elif rig == "humanoid_v0":
+        bodies = humanoid_v0()
+        xml, joints = export_mjcf(bodies)
+        metadata = {"version": 0, "frame": "+Z up, +Y forward, +X right", "mass_kg": sum(body.mass for body in bodies),
                 "visual_bones": {body.name: body.visual_bone for body in bodies},
                 "semantics": {"root": "pelvis", "torso": "chest", "head": "head", "feet": ["foot_l", "foot_r"]},
                 "joints": joints}
+    else:
+        raise ValueError(f"unknown humanoid rig: {rig}")
+    (directory / "humanoid.xml").write_text(xml + "\n", encoding="utf-8")
     (directory / "humanoid.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     return metadata
 
@@ -122,6 +129,7 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--rig", choices=("mimickit_amp", "humanoid_v0"), default="mimickit_amp")
     args = parser.parse_args()
-    result = write_rig(args.output)
+    result = write_rig(args.output, args.rig)
     print(f"Wrote {len(result['joints'])} hinges and {result['mass_kg']:g} kg to {args.output}")

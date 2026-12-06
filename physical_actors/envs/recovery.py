@@ -7,7 +7,7 @@ import torch
 from physical_actors.envs.fall import enable_motors
 from physical_actors.envs.standing import StandingEnv
 from physical_actors.tasks.recovery import (
-    FAILURE_LIMITS, QUIET_UP, RESET_WEIGHTS, REWARD_WEIGHTS, STEP_RESET_WEIGHTS, SUPPORT_BW,
+    FAILURE_LIMITS, MOTOR_DEVELOPMENT_PANEL, QUIET_UP, RESET_WEIGHTS, REWARD_WEIGHTS, STEP_RESET_WEIGHTS, SUPPORT_BW,
     recovery_terms, step_training_cases, training_pools,
 )
 from physical_actors.tasks.standing import RECOVERY_SPEED_MPS, RECOVERY_WINDOW_S
@@ -21,7 +21,8 @@ class RecoveryEnv(StandingEnv):
             raise ValueError("recovery requires the nominal standing policy contract")
         super().__init__(cfg, recovery_observations=recovery_observations, limb_observations=limb_observations,
                          wide_leg_targets=wide_leg_targets)
-        if (report["panel"] != "moving_handoff_development_v2"
+        training_panel = report["panel"] == MOTOR_DEVELOPMENT_PANEL and report.get("split") == "train"
+        if (not (report["panel"] == "moving_handoff_development_v2" or training_panel)
                 or report["rig_sha256"] != self.contract["mjcf_sha256"]
                 or report["joints"] != [j["name"] for j in self.contract["joints"]]
                 or report["feet"] != [self.links.names[i] for i in self.feet]

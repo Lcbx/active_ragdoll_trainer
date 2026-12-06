@@ -12,6 +12,7 @@ import random
 import subprocess
 import sys
 
+from physical_actors.actors.humanoid.amp import AMP_RIG
 from physical_actors.checkpoints import encode_contract, file_sha256, load_checkpoint, load_state, save_state
 from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
 from physical_actors.tasks.locomotion import STANDING_COMMAND_OBSERVATION, VELOCITY_COMMAND_OBSERVATION
@@ -59,6 +60,10 @@ def _resume_contract_hashes(contract, *, add_settling_reward):
             for field in LEGACY_SETTLING_RAMP:
                 del task[field]
             contracts.append({**contract, "task": task})
+    if contract.get("actor") == AMP_RIG and task.get("directional_action_scale") is True:
+        # Early AMP runs could save the flag as false with the same directional motor targets.
+        contracts += [{**item, "task": {**item["task"], "directional_action_scale": False}}
+                      for item in contracts]
     return {sha256(encode_contract(item)).hexdigest() for item in contracts}
 
 
@@ -365,7 +370,7 @@ def train(output, *, env_cfg, backend, seed=None, iterations, steps, learning_ra
             if warm_start_action_std_scale is not None:
                 _rescale_action_std(actor.distribution, warm_start_action_std_scale)
         metadata = {
-            **identity, "environment": asdict(env_cfg), "seed": seed,
+            **identity, "environment": asdict(env.cfg), "seed": seed,
             "requested_backend": backend, "device": str(device),
             "cuda": torch.version.cuda, "gpu": torch.cuda.get_device_name(device) if use_cuda else None,
             "code": _git_state(), "resume_from": str(Path(resume).resolve()) if resume is not None else None,
@@ -446,6 +451,8 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--schedule", choices=("adaptive", "fixed"), default="adaptive")
     parser.add_argument("--directional-action-scale", action="store_true")
+    parser.add_argument("--rig", choices=(AMP_RIG, "humanoid_v0"),
+                        help="Fresh runs default to MimicKit AMP. Continuations use the checkpoint rig.")
     parser.add_argument("--p1b", action="store_true", help="Enable the perturbed-start standing curriculum")
     locomotion_mode = parser.add_mutually_exclusive_group()
     locomotion_mode.add_argument("--p2", action="store_true", help="Train start, low forward speed and stop commands")
@@ -504,7 +511,16 @@ def main():
         episode_seconds = 20.0
     else:
         episode_seconds = 6.5 if args.p2_two_step else 5.3 if args.p2_step else 10.0
-    env_cfg = StandingConfig(num_envs=args.envs, episode_seconds=episode_seconds,
+    source = args.resume or args.warm_start
+    rig = args.rig or (AMP_RIG if source is None else "humanoid_v0")
+    if source is not None:
+        contract_path = source.with_name("contract.json")
+        # Resume can also validate a standalone checkpoint against the rebuilt contract.
+        if contract_path.is_file() or args.warm_start is not None:
+            rig = json.loads(contract_path.read_bytes())["actor"]
+            if args.rig is not None and args.rig != rig:
+                parser.error("--rig must match the checkpoint rig")
+    env_cfg = StandingConfig(num_envs=args.envs, episode_seconds=episode_seconds, rig=rig,
                              directional_action_scale=args.directional_action_scale, perturbed_starts=args.p1b,
                              observation_noise=args.p1b if args.observation_noise is None else args.observation_noise,
                              domain_randomization=args.p1b if args.domain_randomization is None else args.domain_randomization,

@@ -2,8 +2,30 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from physical_actors.actors.humanoid.amp import AMP_RIG, amp_mjcf
 from physical_actors.actors.humanoid.assets import DEFAULT_RESOURCES, read_glb_json, skin_hierarchy
 from physical_actors.actors.humanoid.rig import export_mjcf, humanoid_v0
+
+
+def test_amp_preserves_collision_shapes_and_motor_order():
+    xml, metadata = amp_mjcf()
+    root = ET.fromstring(xml)
+    assert root.get("model") == AMP_RIG
+    assert len(root.findall(".//freejoint")) == 1
+    assert len(root.findall(".//body")) == 15
+    assert len(root.findall(".//geom[@name]")) == 18
+    joints = metadata["joints"]
+    assert len(joints) == 28
+    assert [element.get("name") for element in root.findall(".//worldbody//joint")] == [
+        joint["name"] for joint in joints
+    ]
+    assert root.find("actuator") is None
+    assert all(joint["limits"][0] + 0.02 <= joint["neutral"] <= joint["limits"][1] - 0.02
+               for joint in joints)
+    for side in ("l", "r"):
+        assert metadata["soles"][f"foot_{side}"][1] == (0.045, 0.0885, 0.0275)
+        assert root.find(f'.//body[@name="foot_{side}"]/joint[@name="foot_{side}_z"]') is not None
+        assert root.find(f'.//body[@name="hand_{side}"]/geom').get("type") == "sphere"
 
 
 def test_humanoid_contract_and_visual_bones():
