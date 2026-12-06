@@ -50,15 +50,25 @@ def test_fallen_loader_checks_split_integrity_and_rig(tmp_path):
     metadata = {"schema": 1, "rig_sha256": "active", "joint_names": ["hinge"], "postures": POSTURES,
                 "splits": {"val": {"sha256": sha256(path.read_bytes()).hexdigest(),
                                    "counts": dict.fromkeys(POSTURES, 1), "walking_falls": 1, "relaxed_drops": 2}}}
-    (tmp_path / "manifest.json").write_text(json.dumps(metadata), encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    original_digest = sha256(manifest.read_bytes()).hexdigest()
     contract = {"mjcf_sha256": "active", "joints": [{"name": "hinge", "limits": [-1, 1]}]}
     poses, codes = load_bank(tmp_path, "val", contract)
     np.testing.assert_array_equal(poses, qpos)
     np.testing.assert_array_equal(codes, [0, 1, 2])
-    _, _, frames = load_bank(tmp_path, "val", contract, include_sources=True)
+    _, _, frames = load_bank(tmp_path, "val", contract, include_sources=True, expected_manifest_sha256=original_digest)
     np.testing.assert_array_equal(frames, [4, -1, -1])
     with pytest.raises(ValueError, match="active rig"):
         load_bank(tmp_path, "val", {**contract, "mjcf_sha256": "other"})
+    replacement = qpos.copy()
+    replacement[:, 2] += 0.1
+    np.savez(path, qpos=replacement, posture=np.arange(3), walking_frame=[4, -1, -1])
+    metadata["splits"]["val"]["sha256"] = sha256(path.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    np.testing.assert_array_equal(load_bank(tmp_path, "val", contract)[0], replacement)
+    with pytest.raises(ValueError, match="bank manifest does not match the report"):
+        load_bank(tmp_path, "val", contract, expected_manifest_sha256=original_digest)
     np.savez(path, qpos=qpos[:1], posture=np.zeros(1, dtype=int))
     with pytest.raises(ValueError, match="manifest"):
         load_bank(tmp_path, "val", contract)

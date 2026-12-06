@@ -12,8 +12,10 @@ from physical_actors.eval.standing import (
     SPLIT_STARTS, _sampled_policy, kick_heading, kick_window,
     rollout_steps, standing_session, standing_trial,
 )
+from physical_actors.view import scenarios
 
 SEED_LIMIT = 2**32
+STANDING_VIEW_SCENARIOS = (*STANDING_SCENARIOS, "training")
 
 
 class ScenePlayer:
@@ -52,6 +54,14 @@ class ScenePlayer:
             self.observation_noise_trial = None
         self.env.restart_trial(*trial, observation_noise_trial=self.observation_noise_trial)
         self._start(trial)
+
+    @property
+    def trial_id(self):
+        return self.seed
+
+    @property
+    def dt(self):
+        return self.env.dt
 
     def new_trial(self):
         self.restart(standing_trial((self.seed + 1) % SEED_LIMIT))
@@ -122,10 +132,10 @@ def _play_window(player, scenario, policy_name, backend, source):
     )
     actor = player.env.contract["actor"]
     policy_label = Path(policy_name).name
-    controls = "Space play/pause | . step | R restart | N next seed"
+    controls = "Space play/pause | . step | R restart | N next trial"
     print(controls + " | drag to orbit | scroll to zoom", flush=True)
-    identity = f"{actor} | standing/{scenario} | {policy_label} | {backend}"
-    launch_seed = player.seed
+    identity = f"{actor} | {scenario} | {policy_label} | {backend}"
+    launch_trial = player.trial_id
     deadline = perf_counter()
     previous_title = None
     while viewer.is_alive():
@@ -134,15 +144,15 @@ def _play_window(player, scenario, policy_name, backend, source):
         now = perf_counter()
         if player.playing and now >= deadline:
             player.advance()
-            deadline = max(now, deadline + player.env.dt)
+            deadline = max(now, deadline + player.dt)
         elif not player.playing:
             deadline = now
-        trial_source = source if player.seed == launch_seed else "trial"
+        trial_source = source if player.trial_id == launch_trial else "trial"
         title = f"Live {trial_source} | {player.status()} | {identity}"
         if title != previous_title:
             caption.viewer.set_caption(title)
             previous_title = title
-        if player.result is not None and player.result["outcome"] == "simulation_fault":
+        if player.result is not None and player.result["outcome"] in ("simulation_fault", "simulator_fault"):
             # Keep the last drawn state if a solver frame has nonfinite transforms.
             caption.viewer.refresh()
         else:
@@ -150,14 +160,15 @@ def _play_window(player, scenario, policy_name, backend, source):
         sleep(0.002 if player.playing else 0.01)
 
 
-def _launch_inputs(args):
+def _launch_inputs(args, report=None):
     checkpoint, ankle = args.checkpoint, args.ankle_feedback
     scenario, duration, seed = args.scenario, args.episode_seconds, args.seed
     yaw = sample_seed = start_stage = observation_noise_trial = None
     std_scale = 1.0
     source = "trial"
     if args.report is not None:
-        report = json.loads(args.report.read_text(encoding="utf-8"))
+        if report is None:
+            report = json.loads(args.report.read_text(encoding="utf-8"))
         rows = report["episodes"]
         selected = next(((index, row) for index, row in enumerate(rows)
                          if seed is None or row["seed"] == seed), None)
@@ -170,20 +181,21 @@ def _launch_inputs(args):
         duration = report["task"]["episode_seconds"]
         start_stage = report.get("start_stage")
         policy = report["policy"]
-        ankle = policy == "ankle_feedback"
-        if policy not in ("zero_action", "ankle_feedback"):
+        ankle = checkpoint is None and policy == "ankle_feedback"
+        if checkpoint is None and policy not in ("zero_action", "ankle_feedback"):
             checkpoint = Path(policy)
         sample_seed = report.get("action_sample_seed")
         std_scale = report.get("action_std_scale", 1.0)
         source = f"from {report['split']} report (1 env)"
     else:
-        seed = SPLIT_STARTS["val"] if seed is None else seed
+        seed = SPLIT_STARTS[getattr(args, "split", None) or "val"] if seed is None else seed
         scenario = scenario or "nominal"
+        start_stage = getattr(args, "start_stage", None)
     if not 0 <= seed < SEED_LIMIT:
         raise ValueError("seed must be in [0, 2**32)")
     if yaw is not None and not isfinite(yaw):
         raise ValueError("report yaw must be finite")
-    if scenario not in STANDING_SCENARIOS:
+    if scenario not in STANDING_VIEW_SCENARIOS:
         raise ValueError(f"unknown standing scenario: {scenario}")
     if duration is not None and (not isfinite(duration) or duration <= 0):
         raise ValueError("episode seconds must be finite and positive")
@@ -193,39 +205,75 @@ def _launch_inputs(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", choices=("standing",), default="standing")
-    parser.add_argument("--scenario", choices=STANDING_SCENARIOS)
+    parser.add_argument("--task", choices=("standing", *scenarios.SCENARIOS), help="Defaults to standing, or inferred from a report")
+    parser.add_argument("--scenario", help="Standing includes " + ", ".join(STANDING_VIEW_SCENARIOS)
+                        + ". " + ". ".join(f"{task} includes {', '.join(names)}"
+                                          for task, names in scenarios.SCENARIOS.items()))
     controller = parser.add_mutually_exclusive_group()
     controller.add_argument("--checkpoint", type=Path)
     controller.add_argument("--ankle-feedback", action="store_true")
-    controller.add_argument("--report", type=Path, help="Open a trial from a standing evaluation JSON")
+    parser.add_argument("--report", type=Path, help="Open a trial from a standing, fall or get-up evaluation JSON")
     parser.add_argument("--seed", type=int, help="Trial seed. Defaults to the first report row or 1000000")
     parser.add_argument("--episode-seconds", type=float)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
+    scenarios.add_options(parser)
     args = parser.parse_args()
-    if args.report and (args.scenario is not None or args.episode_seconds is not None):
-        parser.error("--report supplies the scenario and episode duration")
+    if args.report and args.ankle_feedback:
+        parser.error("--report cannot be combined with --ankle-feedback")
     try:
-        (trial, checkpoint, ankle, scenario, duration, sample_seed, std_scale,
-         source, start_stage, observation_noise_trial) = _launch_inputs(args)
+        report = json.loads(args.report.read_text(encoding="utf-8")) if args.report else None
+        report_task = scenarios.report_task(report) if report is not None else None
+        if args.task is not None and report_task is not None and args.task != report_task:
+            raise ValueError(f"the report contains {report_task} trials")
+        args.task = args.task or report_task or "standing"
+        scenarios.validate_options(args, report)
+        inputs = None
+        if args.task == "standing":
+            if report is not None and any(value is not None for value in (args.scenario, args.episode_seconds,
+                                                                          args.split, args.start_stage)):
+                raise ValueError("--report supplies the scenario, start stage, split and episode duration")
+            inputs = _launch_inputs(args, report)
+            checkpoint = inputs[1]
+            if args.scenario == "training" and checkpoint is None:
+                raise ValueError("the training scenario requires --checkpoint")
+            if checkpoint is not None and not checkpoint.is_file():
+                raise ValueError(f"checkpoint is unavailable at {checkpoint}; use --checkpoint to open a local copy")
+        _play(args, report, inputs)
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(str(error))
-    if checkpoint is not None and not checkpoint.is_file():
-        parser.error(f"checkpoint is unavailable at {checkpoint}; use --checkpoint to open a local copy")
 
+
+def _play(args, report, inputs):
     import genesis as gs
 
     viewer_options = gs.options.ViewerOptions(
         res=(1000, 720), run_in_thread=False, camera_pos=(2.7, -3.2, 1.9), camera_lookat=(0., 0., 0.82),
         enable_help_text=False, enable_default_keybinds=False, update_on_setters=False, realtime_factor=None,
     )
+
+    def play_window(player, scenario, policy, source):
+        _play_window(player, scenario, policy, gs.backend.name, source)
+
+    if args.task == "fall":
+        scenarios.play_fall(args, report, viewer_options, play_window)
+        return
+    if args.task == "get-up":
+        scenarios.play_get_up(args, report, viewer_options, play_window)
+        return
+    if args.task != "standing":
+        scenarios.play_command_task(args, viewer_options, play_window)
+        return
+    (trial, checkpoint, ankle, scenario, duration, sample_seed, std_scale,
+     source, start_stage, observation_noise_trial) = inputs
+    training = scenario == "training"
     with standing_session([trial], checkpoint=checkpoint, ankle_feedback=ankle, episode_seconds=duration,
-                          backend=args.backend, scenario=scenario, viewer_options=viewer_options,
-                          start_stage=start_stage, observation_noise_trial=observation_noise_trial) as session:
+                          backend=args.backend, scenario="recorded" if training else scenario, viewer_options=viewer_options,
+                          start_stage=start_stage, observation_noise_trial=observation_noise_trial,
+                          training_settings=training) as session:
         env, policy, policy_name, _, _ = session
         player = ScenePlayer(env, policy, trial[0], scenario=scenario, sample_seed=sample_seed,
                              std_scale=std_scale, yaw=trial[1], observation_noise_trial=observation_noise_trial)
-        _play_window(player, scenario, policy_name, gs.backend.name, source)
+        play_window(player, f"standing/{scenario}", policy_name, source)
 
 
 if __name__ == "__main__":

@@ -339,16 +339,19 @@ tasks as their evaluators become available.
 `python -m physical_actors.view.scene --task standing --scenario kick --checkpoint PATH --seed 1000000`
 opens one running Genesis environment with the actual collision shapes and
 floor visible. The window starts paused with an orbit camera. Space plays or
-pauses, period advances one control interval, R restarts the same seed, and N
-starts the next seed. The title shows simulated time, the actor, policy,
+pauses, period advances a step, R restarts the trial, and N advances to the
+next seed or case. The title shows simulated time, the actor, policy,
 backend and outcome. Kick scenes show the applied direction and time. The
-[scene player](physical_actors/view/scene.py) accepts checkpoints, the existing
-standing baselines and a trial selected from a standing report. See the
-[launch commands](physical_actors/actors/humanoid/README.md#live-standing-scene).
+[scene player](physical_actors/view/scene.py) covers standing, the push grid,
+forward locomotion, one- and two-step cues, Walking falls, and get-up from
+settled or screened clip poses. It accepts standing, fall and get-up reports
+for selecting live trials. See the
+[launch commands](physical_actors/actors/humanoid/README.md#live-task-viewer).
 
 Use the existing actor rig, task reset, policy loading, motor step and kick
 schedule. Each single step advances one control interval with the configured
-physics substeps. Pause and render pacing affect wall time only. Hold the
+physics substeps. Fall playback advances one physics sample so the handoff is
+visible. Pause and render pacing affect wall time only. Hold the
 terminal frame until restart so the fall or final stance stays visible. Label
 the launched seed, resolved backend and scenario as a live run. Keep saved
 evaluation results tied to their original batch and label changed live

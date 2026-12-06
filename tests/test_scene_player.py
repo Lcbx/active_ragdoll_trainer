@@ -1,11 +1,35 @@
 import argparse
+from contextlib import nullcontext
 import json
 import os
+import sys
+from types import SimpleNamespace
 
 import pytest
 
 from physical_actors.eval.standing import evaluate, scenarios, standing_session, standing_trial
+from physical_actors.view import scene
+from physical_actors.view import scenarios as playback
 from physical_actors.view.scene import ScenePlayer, _launch_inputs
+
+
+@pytest.mark.parametrize(("argv", "task"), [
+    (["--task", "push", "--scenario", "off-balance", "--direction", "back"], "push"),
+    (["--task", "locomotion", "--scenario", "zero-command"], "locomotion"),
+    (["--task", "step-stop", "--scenario", "zero-cue", "--steps", "2"], "step-stop"),
+    (["--task", "get-up", "--scenario", "supine", "--index", "0"], "get-up"),
+    ([], "fall"),
+])
+def test_scene_dispatches_task_and_legacy_fall_report(monkeypatch, tmp_path, argv, task):
+    if not argv:
+        report = tmp_path / "fall.json"
+        report.write_text(json.dumps({"cases": [], "post_handoff_seconds": 6}), encoding="utf-8")
+        argv = ["--report", str(report), "--checkpoint", "relocated.pt"]
+    monkeypatch.setattr("sys.argv", ["scene", *argv])
+    launched = []
+    monkeypatch.setattr(scene, "_play", lambda args, report, inputs: launched.append(args.task))
+    scene.main()
+    assert launched == [task]
 
 
 def test_scene_launch_selects_report_trial(tmp_path):
@@ -34,6 +58,64 @@ def test_scene_launch_selects_report_trial(tmp_path):
     args.seed = 1_000_002
     with pytest.raises(ValueError, match="selected trial seed"):
         _launch_inputs(args)
+
+
+def test_fall_report_uses_embedded_poses_and_labels_selected_gain(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    from physical_actors import checkpoints
+
+    pose = [0, 0, 0.8, 1, 0, 0, 0, 0]
+    kick = [-1.4, 0, 0]
+    missing = tmp_path / "walking.npz"
+    report = dict(reference=str(missing), checkpoint="model.pt", rig_sha256="rig", physics_dt_s=1 / 120,
+                  post_handoff_seconds=6, cases=[dict(frame=1, kick_direction="left", kick_delta_v_mps=1.4,
+                                                      passive_steps=6, reset_qpos=pose, kick_world_delta_v_mps=kick)],
+                  leg_gain_ablation={"gain_scales": {"low": 0.25, "high": 0.75}})
+    args = SimpleNamespace(reference=None, controller="soft-legs", leg_gain=None, checkpoint=None,
+                           frame=None, direction=None, strength=None, passive_steps=None, pilot_split=None,
+                           episode_seconds=None, index=None, backend="cpu")
+    env = SimpleNamespace(cfg=SimpleNamespace(forward_commands=False, physics_dt=1 / 120),
+                          contract={"solver_substeps": 1, "mjcf_sha256": "rig"},
+                          neutral=torch.zeros(1), reset_qpos=torch.zeros(8), dt=1 / 60,
+                          low=torch.tensor([-1.0]), high=torch.tensor([1.0]))
+    monkeypatch.setitem(sys.modules, "physical_actors.envs.fall", SimpleNamespace(screened_poses=None))
+    monkeypatch.setattr(checkpoints, "load_checkpoint", lambda _: SimpleNamespace(contract={}))
+    monkeypatch.setattr(playback, "standing_session", lambda *_args, **_kwargs: nullcontext((env, None, "model.pt")))
+    resets = []
+    monkeypatch.setattr(playback.fall, "reset_fall", lambda _, p, k, n: resets.append((p, k, n)))
+    gains = []
+
+    def replay(*_args, leg_gain_scales, **_kwargs):
+        gains.extend(leg_gain_scales)
+        return iter(())
+
+    labels = []
+    monkeypatch.setattr(playback.fall, "fall_steps", replay)
+    with pytest.raises(ValueError, match=r"--leg-gain.*0\.25, 0\.75"):
+        playback.play_fall(args, report, None, None)
+    args.leg_gain = 0.75
+    playback.play_fall(args, report, None, lambda _, __, label, ___: labels.append(label))
+    p, k, n = resets[0]
+    torch.testing.assert_close(p, torch.tensor([pose]))
+    torch.testing.assert_close(k, torch.tensor([kick]))
+    assert n == 1 and gains == [0.75] and labels == ["soft-legs (leg gain 0.75)"]
+    args.reference = missing
+    with pytest.raises(FileNotFoundError):
+        playback.play_fall(args, report, None, None)
+
+
+def test_locomotion_viewer_accepts_standing_baseline(monkeypatch):
+    pytest.importorskip("torch")
+    replayed = []
+    env = SimpleNamespace(cfg=SimpleNamespace(forward_commands=False), dt=1 / 60, max_episode_length=600,
+                          restart_trial=lambda *trial: replayed.append(trial))
+    monkeypatch.setattr(playback, "standing_session", lambda *_args, **_kwargs: nullcontext((env, None, "standing.pt")))
+    args = SimpleNamespace(task="locomotion", checkpoint="standing.pt", scenario="forward", split="val", seed=None,
+                           start_stage=None, episode_seconds=None, speed=0.3, backend="cpu")
+    labels = []
+    playback.play_command_task(args, None, lambda player, *_: labels.append(player.status()))
+    assert replayed == [standing_trial(1_000_000)]
+    assert "standing baseline (no command)" in labels[0]
 
 
 @pytest.mark.parametrize(("scenario", "duration"), [("varied", 0.06), ("kick", 3.04)])

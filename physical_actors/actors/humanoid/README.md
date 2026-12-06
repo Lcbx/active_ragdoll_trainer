@@ -3876,30 +3876,53 @@ while taking higher pelvis loads. This single-seed pilot used new kicks
 on the same test poses and supplies no evidence for adopting the reward
 or closing the P4a gate.
 
-## Live standing scene
+## Live task viewer
 
 Open the native Genesis viewer with the humanoid and floor collision shapes.
-The first command plays the zero-action baseline. The others load a checkpoint
-or the controller and selected trial from a standing evaluation report.
+Run each command from the repository root.
 
 ```powershell
 python -m physical_actors.view.scene --scenario nominal
 python -m physical_actors.view.scene --scenario kick --checkpoint build/p1a/seed-0/model_149.pt --seed 1000000
 python -m physical_actors.view.scene --report build/p1b/nominal-reset-pilot/mixed/val-kick.json --seed 1000000
+python -m physical_actors.view.scene --task push --scenario off-balance --direction back --strength 0.3 --checkpoint build/p1a/seed-0/model_149.pt
+python -m physical_actors.view.scene --task locomotion --checkpoint build/p2/warm-seed-0/model_149.pt
+python -m physical_actors.view.scene --task locomotion --checkpoint build/p1a/seed-0/model_149.pt
+python -m physical_actors.view.scene --task step-stop --checkpoint build/p2-step/imitation-ppo/model_100.pt
+python -m physical_actors.view.scene --task fall --reference build/walking-reference/walking.npz --pilot-split leg-gain-confirm --checkpoint build/p4a/neutral-residual-seed-43/model_99.pt
+python -m physical_actors.view.scene --report build/p4a/leg-gain-confirm.json --controller soft-legs
+python -m physical_actors.view.scene --task get-up --scenario supine --bank build/p4b-settled-final
+python -m physical_actors.view.scene --task get-up --bank build/p4b-settled-final --clip-resets build/p4b-crouch-probe/wider-bank/resets.npz --index 100 --checkpoint build/p4b-crouch-probe/imitation-extended-v1/neutral/model.pt
 ```
 
 The window starts paused. Use **Space** to play or pause, **.** to advance one
-control interval, **R** to restart the current seed, and **N** for the next
-seed. Drag to orbit and scroll to zoom. The title shows simulated time and the
-outcome. A kick arrow marks where the disturbance was applied and points in
-its direction. After termination the scene holds the final pose. Use
-`--ankle-feedback` for the ankle baseline or `--backend gpu` for GPU physics.
+step, **R** to restart the current trial, and **N** for the next seed or bank
+case. In fall playback, a step is one physics sample so the passive interval
+and motor handoff can be inspected separately. Other tasks advance by one
+control interval. Drag to orbit and scroll to zoom. The title shows simulated
+time and the outcome. Standing kick replay shows the disturbance with an arrow.
+After termination the scene holds the final pose. Use `--backend gpu` for GPU
+physics.
+
+| Task | Scenario options |
+| --- | --- |
+| Standing | Nominal, varied, clean varied, kick, varied kick, and recorded checkpoint settings. Use `--scenario training` to include the saved push schedule and episode duration when replaying a training checkpoint. |
+| Push | Quiet or off-balance starts. Set `--direction`, `--strength` and `--push-time`. Use `--direction none` for a push-free trial. |
+| Locomotion | Forward or zero command. Use `--speed` to change the forward target. Standing checkpoints replay as the no-command baseline on the same starts. |
+| Step-and-stop | Cue or zero cue. Use `--steps 2` for a two-step cue, or select a two-step checkpoint. `--start-stage` enables varied starts and `--pose-only` clears the initial root velocity. |
+| Fall | Select a Walking panel or set `--frame`, `--direction`, `--strength` and `--passive-steps`. Compare `policy`, `passive`, `neutral-pd`, `soft-legs` and `lateral-soft-legs`. |
+| Get-up | Settled prone, supine or lateral poses, the upright sanity control, or screened clip resets. Compare `policy`, `passive` and `neutral-pd`. |
 
 Launching from a report starts a new single-environment rollout on CPU by
-default. Observation noise uses the report row's original split seed and slot,
-including on restart. The outcome can differ from the saved batch, especially
-when using a different backend or when the policy samples actions. To use the
-trained policy, make its checkpoint and adjacent `contract.json` available.
+default. Standing reports select by `--seed` and replay observation noise from
+the original split seed and slot. Fall and get-up reports select by zero-based
+`--index`. Fall playback uses the report's embedded poses and kicks. Pass
+`--reference` to check the reset poses against a Walking archive. For a soft-leg
+controller, specify `--leg-gain` if the report has no unique scale for that
+controller. The window shows the selected scale. Get-up playback verifies the
+bank against the report's manifest hash. Use `--bank` to point to a relocated
+copy. The rollout outcome can differ from the saved batch. To relocate a
+trained policy, pass `--checkpoint` with its adjacent `contract.json` available.
 ## P4a neutral-PD residual pilot
 
 The policy starts with a zero mean correction at handoff. It retains the

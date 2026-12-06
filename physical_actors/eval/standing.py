@@ -13,10 +13,10 @@ from statistics import mean
 
 from physical_actors.checkpoints import Checkpoint, load_checkpoint
 from physical_actors.envs.disturbance import apply_link_forces
-from physical_actors.eval.outcomes import FELL, OUTCOME_NAMES, SURVIVED, outcome_codes
+from physical_actors.eval.outcomes import FELL, OUTCOME_NAMES, SURVIVED, finish_replay, outcome_codes
 from physical_actors.tasks.standing import (
     DOMAIN_RANGES, LEGACY_SETTLING_RAMP, RECOVERY_SPEED_MPS, RECOVERY_TILT_DEG, RECOVERY_WINDOW_S,
-    START_STAGES, StandingConfig,
+    START_STAGES, PushSchedule, StandingConfig,
 )
 
 
@@ -279,19 +279,13 @@ def _rollout(env, policy, trials, **options):
     import torch
 
     with torch.inference_mode():
-        # A generator yields the step boundaries used by the live player.
-        rollout = rollout_steps(env, policy, trials, **options)
-        while True:
-            try:
-                next(rollout)
-            except StopIteration as finished:
-                return finished.value
+        return finish_replay(rollout_steps(env, policy, trials, **options))
 
 
 @contextmanager
 def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, backend, scenario, viewer_options=None,
                      start_stage=None, observation_noise_trial=None, allow_fall_policy=False,
-                     batch_dofs_info=False):
+                     batch_dofs_info=False, training_settings=False):
     """Open the same policy and simulator for live playback and batched evaluation."""
     import genesis as gs
     from rsl_rl.models import MLPModel
@@ -313,6 +307,8 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
         if recorded["task"].get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & recorded["task"].keys():
             recorded["task"].update(LEGACY_SETTLING_RAMP)
         cfg = StandingConfig(**{key: value for key, value in recorded["task"].items() if key != "push_schedule"})
+        if training_settings and "push_schedule" in recorded["task"]:
+            cfg = replace(cfg, push_schedule=PushSchedule(**recorded["task"]["push_schedule"]))
         model_cfg = dict(identity["ppo"]["actor"])
         groups = identity["ppo"]["obs_groups"]
         actor_type = model_cfg.pop("class_name")
@@ -331,7 +327,10 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
         cfg = replace(cfg, perturbed_starts=varied, observation_noise=randomized, domain_randomization=randomized,
                       nominal_start_fraction=0.0)
     if episode_seconds is None:
-        episode_seconds = 20.0 if cfg.perturbed_starts or scenario in KICK_SCENARIOS else 10.0
+        if training_settings:
+            episode_seconds = cfg.episode_seconds
+        else:
+            episode_seconds = 20.0 if cfg.perturbed_starts or scenario in KICK_SCENARIOS else 10.0
     if start_stage is None:
         start_stage = len(START_STAGES) - 1
     elif not cfg.perturbed_starts or not 0 <= start_stage < len(START_STAGES):

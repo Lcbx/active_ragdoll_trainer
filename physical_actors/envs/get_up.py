@@ -19,7 +19,8 @@ WIDE_ANKLE_JOINTS = ("foot_l_x", "foot_r_x")
 
 class GetUpEnv(StandingEnv):
     def __init__(self, cfg, bank, *, split, seed, clip_resets=None, curriculum_steps=None,
-                 contract_version=get_up.CONTRACT_VERSION, wide_leg_targets=False, wide_ankle_targets=False):
+                 contract_version=get_up.CONTRACT_VERSION, wide_leg_targets=False, wide_ankle_targets=False,
+                 viewer_options=None, expected_manifest_sha256=None):
         legacy = contract_version == get_up.LEGACY_CONTRACT_VERSION
         if contract_version != get_up.CONTRACT_VERSION and (not legacy or split not in ("val", "test")):
             raise ValueError("unsupported get-up observation contract for this split")
@@ -37,13 +38,15 @@ class GetUpEnv(StandingEnv):
         if (cfg.forward_commands or cfg.perturbed_starts or cfg.observation_noise or cfg.domain_randomization
                 or cfg.push_schedule is not None or cfg.episode_seconds < get_up.RECOVERY_WINDOW_S):
             raise ValueError("get-up requires clean proprioception and a full standing-hold window")
-        super().__init__(cfg, actor_link_contacts=not legacy)
+        super().__init__(cfg, actor_link_contacts=not legacy, viewer_options=viewer_options)
         if self.joint_qpos != list(range(7, 7 + self.num_actions)):
             raise ValueError("fallen reset bank requires the active free-root joint order")
         self.contract["get_up"] = get_up.contract(contract_version)
         if wide_leg_targets or wide_ankle_targets:
             self._widen_targets(wide_leg_targets, wide_ankle_targets)
-        poses, self.postures, self.walking_frames = load_bank(bank, split, self.contract, include_sources=True)
+        poses, self.postures, self.walking_frames = load_bank(
+            bank, split, self.contract, include_sources=True, expected_manifest_sha256=expected_manifest_sha256
+        )
         self.poses = self.neutral.new_tensor(poses)
         self.split = split
         self.reset_rng = torch.Generator(device=self.device).manual_seed(seed)
@@ -107,11 +110,16 @@ class GetUpEnv(StandingEnv):
         self._reset_poses(ids, poses)
 
     def reset_trials(self, rows, *, upright=False):
-        if self.split == "train" or len(rows) != self.num_envs:
+        if len(rows) != self.num_envs:
+            raise ValueError("get-up replay requires one fixed start per slot")
+        poses = self.reset_qpos.expand(self.num_envs, -1) if upright else self.poses[rows]
+        self.reset_replay(poses)
+
+    def reset_replay(self, poses):
+        if self.split == "train" or poses.shape != (self.num_envs, self.reset_qpos.numel()):
             raise ValueError("evaluation requires one fixed start per slot from a held-out split")
         self.scene.reset()
         ids = torch.arange(self.num_envs, device=self.device)
-        poses = self.reset_qpos.expand(self.num_envs, -1) if upright else self.poses[rows]
         self._reset_all(lambda selected, **_: self._reset_poses(selected, poses),
                         yaw=None, trial_seeds=None, observation_noise_trial=None)
 

@@ -352,6 +352,45 @@ def test_zero_fall_residual_matches_neutral_pd(genesis_cpu):
         np.testing.assert_array_equal(metric[:, 1], metric[:, 2])
 
 
+def test_single_actor_fall_replay_matches_batched_policy(genesis_cpu):
+    import torch
+
+    from physical_actors.envs.standing import StandingEnv
+    from physical_actors.eval.fall import _simulate, fall_steps, reset_fall
+    from physical_actors.view.scenarios import TrialPlayer
+
+    paired = StandingEnv(StandingConfig(num_envs=3))
+    pose = paired.reset_qpos[None]
+    kick = pose.new_tensor([[0.8, 0, 0]])
+    delay, horizon = 4, 120
+
+    def policy(obs):
+        return pose.new_full((len(obs), paired.num_actions), 0.1)
+
+    with torch.inference_mode():
+        _, _, _, _, faults, handoff, *_ = _simulate(paired, policy, pose, kick, delay, horizon)
+        expected = paired.robot.get_qpos()[2:3].clone()
+        assert not faults.any()
+
+    single = StandingEnv(StandingConfig(num_envs=1))
+
+    def start(_):
+        reset_fall(single, pose, kick, 1)
+        return fall_steps(single, policy, pose, kick, delay, horizon, controller="policy")
+
+    player = TrialPlayer(single, start, lambda *_: "fall", 0, dt=single.cfg.physics_dt, trial_count=1)
+    for _ in range(delay):
+        player.single_step()
+    torch.testing.assert_close(single.robot.get_qpos()[0], pose.new_tensor(handoff[0]), atol=1e-6, rtol=0)
+    for _ in range(horizon):
+        player.single_step()
+    assert player.steps == delay + horizon and player.result is not None
+    torch.testing.assert_close(single.robot.get_qpos(), expected, atol=1e-6, rtol=0)
+    player.restart()
+    assert player.steps == 0 and not player.playing
+    torch.testing.assert_close(single.robot.get_qpos(), pose, atol=0, rtol=0)
+
+
 def test_fall_leg_gain_ablation_scales_only_leg_motors_in_selected_slots(genesis_cpu):
     import numpy as np
     import torch

@@ -11,6 +11,7 @@ import numpy as np
 from physical_actors.checkpoints import file_sha256, load_checkpoint
 from physical_actors.eval.contact_drop import calibrate
 from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
+from physical_actors.eval.outcomes import finish_replay
 from physical_actors.eval.standing import standing_session
 from physical_actors.refs.walking import load_walking_reset_bank
 from physical_actors.tasks.fall import (
@@ -28,7 +29,7 @@ LATERAL_TO_FORWARD_RATIO = 1.2
 DIRECTIONS = {"forward": (0, 1, 0), "backward": (0, -1, 0), "left": (-1, 0, 0), "right": (1, 0, 0)}
 
 
-def _handoff(env, ids, count):
+def _handoff(env, ids, count, driven_ids):
     """Check finite controller pairs and enable motors on the healthy active rows."""
     import torch
 
@@ -47,7 +48,7 @@ def _handoff(env, ids, count):
             paired_error[i] = float(torch.where(by_mode[..., None], delta.abs(), 0).max())
         if max(paired_error) > 1e-5:
             raise RuntimeError(f"passive handoff states diverged across controllers: {paired_error}")
-    driven = ids[count:][finite[count:]]
+    driven = driven_ids[finite[driven_ids]]
     if len(driven):
         enable_motors(env, driven)
         if (not torch.equal(qpos[finite], env.robot.get_qpos()[finite])
@@ -67,20 +68,52 @@ def _validate_leg_gain_scales(scales):
 
 def _simulate(env, policy, poses, kicks, passive_steps, steps, *, neutral_residual_rad=None, leg_gain_scales=(),
               lateral_leg_gain=None):
-    """Run paired controller modes without standing termination or automatic resets."""
+    return finish_replay(fall_steps(
+        env, policy, poses, kicks, passive_steps, steps, neutral_residual_rad=neutral_residual_rad,
+        leg_gain_scales=leg_gain_scales, lateral_leg_gain=lateral_leg_gain,
+    ))
+
+
+def reset_fall(env, poses, kicks, modes):
+    import torch
+
+    from physical_actors.envs.fall import kick_passive, reset_passive
+
+    env.scene.reset()
+    ids = torch.arange(env.num_envs, device=env.device)
+    reset_passive(env, ids, poses.repeat(modes, 1))
+    for row in range(len(poses)):
+        if len(env.robot.detect_collision(env_idx=row)):
+            raise ValueError(f"screened start {row} has a collision on the active backend")
+    if env.robot.get_dofs_velocity().count_nonzero():
+        raise RuntimeError("passive reset did not clear velocities")
+    kick_passive(env, ids, kicks.repeat(modes, 1))
+
+
+def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_residual_rad=None, leg_gain_scales=(),
+               lateral_leg_gain=None, controller=None):
+    """Advance paired trials or a single controller prepared by reset_fall."""
     import torch
     from genesis.utils.geom import inv_quat, transform_by_quat
 
-    from physical_actors.envs.fall import fall_position_targets, kick_passive, reset_passive
+    from physical_actors.envs.fall import fall_position_targets
 
     count = len(poses)
-    modes = len(CONTROLLERS) + len(leg_gain_scales) + (lateral_leg_gain is not None)
+    scaled_modes = {f"neutral_pd_leg_gain_{scale}": scale for scale in leg_gain_scales}
+    modes = (*CONTROLLERS, *scaled_modes, *((LATERAL_LEG_MODE,) if lateral_leg_gain is not None else ()))
+    if controller is not None:
+        if controller not in modes:
+            raise ValueError(f"unknown fall controller: {controller}")
+        modes = (controller,)
     ids = torch.arange(env.num_envs, device=env.device)
-    passive_ids, neutral_ids, policy_ids, *soft_leg_ids = ids.reshape(modes, count)
-    lateral_ids = soft_leg_ids.pop() if lateral_leg_gain is not None else ids[:0]
-    leg_indices = leg_joint_indices(env.contract["joints"]) if soft_leg_ids or len(lateral_ids) else []
+    groups = dict(zip(modes, ids.reshape(len(modes), count), strict=True))
+    passive_ids, neutral_ids, policy_ids = (groups.get(name, ids[:0]) for name in CONTROLLERS)
+    driven_ids = ids[len(passive_ids):]
+    lateral_ids = groups.get(LATERAL_LEG_MODE, ids[:0])
+    soft_legs = [(groups[name], scale) for name, scale in scaled_modes.items() if name in groups]
+    leg_indices = leg_joint_indices(env.contract["joints"]) if soft_legs or len(lateral_ids) else []
     leg_dofs = [env.dofs[i] for i in leg_indices]
-    if modes > len(CONTROLLERS) and not leg_dofs:
+    if (soft_legs or len(lateral_ids)) and not leg_dofs:
         raise ValueError("leg gain replay requires humanoid leg joints")
     lateral_scales = [None] * count
 
@@ -89,14 +122,8 @@ def _simulate(env, policy, poses, kicks, passive_steps, steps, *, neutral_residu
         kd = scales * env.kd[leg_indices]
         env.robot.set_dofs_kp(kp.expand(len(group), -1), leg_dofs, envs_idx=group)
         env.robot.set_dofs_kv(kd.expand(len(group), -1), leg_dofs, envs_idx=group)
-    env.scene.reset()
-    reset_passive(env, ids, poses.repeat(modes, 1))
-    for row in range(count):
-        if len(env.robot.detect_collision(env_idx=row)):
-            raise ValueError(f"screened start {row} has a collision on the active backend")
-    if env.robot.get_dofs_velocity().count_nonzero():
-        raise RuntimeError("passive reset did not clear velocities")
-    kick_passive(env, ids, kicks.repeat(modes, 1))
+    if controller is None:
+        reset_fall(env, poses, kicks, len(modes))
 
     loads = poses.new_empty((passive_steps + steps, env.num_envs, env.n_links))
     velocity_history = poses.new_empty((passive_steps + steps + 1, env.num_envs, 2, 3))
@@ -111,13 +138,17 @@ def _simulate(env, policy, poses, kicks, passive_steps, steps, *, neutral_residu
 
     for tick in range(passive_steps + steps):
         if tick == passive_steps:
-            qpos, velocity, paired_error, handoff_fault = _handoff(env, ids, count)
+            qpos, velocity, paired_error, handoff_fault = _handoff(env, ids, count, driven_ids)
+            if controller is not None and handoff_fault.any():
+                return {"outcome": "simulation_fault"}
             neutral_ids = neutral_ids[~handoff_fault[neutral_ids]]
             policy_ids = policy_ids[~handoff_fault[policy_ids]]
-            soft_leg_ids = [group[~handoff_fault[group]] for group in soft_leg_ids]
-            for group, scale in zip(soft_leg_ids, leg_gain_scales, strict=True):
+            soft_leg_ids = []
+            for group, scale in soft_legs:
+                group = group[~handoff_fault[group]]
                 if len(group):
                     set_leg_gains(group, scale)
+                soft_leg_ids.append(group)
             if len(lateral_ids):
                 healthy = ~handoff_fault[lateral_ids]
                 lateral_ids = lateral_ids[healthy]
@@ -149,7 +180,10 @@ def _simulate(env, policy, poses, kicks, passive_steps, steps, *, neutral_residu
             forces.zero_()
             contact.zero_()
 
-        env.scene.step()
+        if controller is None:
+            env.scene.step()
+        else:
+            env.scene.step(update_visualizer=False)
         sample = env._ground_forces()
         if tick == max(0, passive_steps - env.cfg.decimation):
             forces.zero_()
@@ -165,10 +199,25 @@ def _simulate(env, policy, poses, kicks, passive_steps, steps, *, neutral_residu
         motor_force = env.robot.get_dofs_control_force(env.dofs)
         checked = ids if tick < passive_steps else passive_ids
         passive_motor_peak[checked] = torch.maximum(passive_motor_peak[checked], motor_force[checked].abs().amax(dim=1))
+        if controller is not None:
+            if not (sample.isfinite().all() & env.robot.get_qpos().isfinite().all()
+                    & env.robot.get_dofs_velocity().isfinite().all()):
+                return {"outcome": "simulation_fault"}
+            if invalid_action.any():
+                return {"outcome": "invalid_action"}
+        if tick + 1 < passive_steps + steps:
+            yield
 
     if (passive_motor_peak[~handoff_fault] != 0).any():
         raise RuntimeError("motor torque was present during passive simulation")
     fault = handoff_fault | ~(env.robot.get_qpos().isfinite().all(dim=1) & env.robot.get_dofs_velocity().isfinite().all(dim=1))
+    if controller is not None:
+        landed = bool((loads[:, 0, env.nonfeet] > CONTACT_THRESHOLD_N).any())
+        quiet_steps = ceil(SETTLED_WINDOW_S / env.cfg.physics_dt)
+        quiet = bool(velocity_history[-quiet_steps:, 0, 0].norm(dim=1).max() < SETTLED_SPEED_MPS)
+        recovered = not landed and quiet and bool(supported[-quiet_steps:, 0].all())
+        return {"outcome": "standing_recovery" if recovered else "settled_landing" if landed and quiet
+                else "landed" if landed else "completed"}
     return (loads.cpu().numpy(), velocity_history.cpu().numpy(), head_height.cpu().numpy(),
             invalid_action.cpu().numpy(), fault.cpu().numpy(), qpos, velocity, paired_error, lateral_scales,
             supported.cpu().numpy())

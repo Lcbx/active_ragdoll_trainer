@@ -18,6 +18,17 @@ VELOCITY_COLUMNS = ("pelvis_right_mps", "pelvis_forward_mps", "pelvis_yaw_rate_r
 LOCOMOTION_COLUMNS = TRACE_COLUMNS + VELOCITY_COLUMNS
 
 
+def set_forward_command(env, speed):
+    first, stop = ceil(START_S / env.dt), ceil(STOP_S / env.dt)
+    if first >= stop or stop + ceil(RECOVERY_WINDOW_S / env.dt) > env.max_episode_length:
+        raise ValueError("control interval must allow a moving phase and a full post-stop window")
+    if env.cfg.forward_commands:
+        env.move_steps[:, 0] = first
+        env.move_steps[:, 1] = stop
+        env.forward_speed[:] = speed
+    return first, stop
+
+
 def score(trace, rows, *, first, stop, speed, actor_receives_command=True):
     import numpy as np
 
@@ -77,14 +88,7 @@ def evaluate(checkpoint, *, backend="cpu", split="val", episodes=64, speed=0.3, 
                           backend=backend, scenario="nominal") as (env, policy, name, versions, iteration):
         import genesis as gs
 
-        first, stop = ceil(START_S / env.dt), ceil(STOP_S / env.dt)
-        if first >= stop or stop + ceil(RECOVERY_WINDOW_S / env.dt) > env.max_episode_length:
-            raise ValueError("control interval must allow a moving phase and a full post-stop window")
-        # Every trial starts at rest. Only P2 policies use command observations.
-        if env.cfg.forward_commands:
-            env.move_steps[:, 0] = first
-            env.move_steps[:, 1] = stop
-            env.forward_speed[:] = speed
+        first, stop = set_forward_command(env, speed)
         qpos = env.robot.get_qpos().tolist()
         dof_velocity = env.robot.get_dofs_velocity().tolist()
         trace = torch.full((env.max_episode_length, episodes, len(LOCOMOTION_COLUMNS)), torch.nan, device=env.device)

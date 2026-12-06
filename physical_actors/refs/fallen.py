@@ -3,6 +3,7 @@
 import argparse
 from hashlib import sha256
 from importlib.metadata import version
+from io import BytesIO
 from itertools import product
 import json
 from pathlib import Path
@@ -33,12 +34,15 @@ LIMITS = {
 }
 
 
-def load_bank(directory, split, contract, *, include_sources=False):
+def load_bank(directory, split, contract, *, include_sources=False, expected_manifest_sha256=None):
     """Load verified reset poses, posture codes and optionally Walking frame IDs."""
     directory = Path(directory)
     if split not in QUOTAS:
         raise ValueError(f"unknown fallen reset split {split!r}")
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    encoded = (directory / "manifest.json").read_bytes()
+    if expected_manifest_sha256 is not None and sha256(encoded).hexdigest() != expected_manifest_sha256:
+        raise ValueError("get-up reset bank manifest does not match the report")
+    manifest = json.loads(encoded)
     joints = contract["joints"]
     if (manifest["schema"] != 1 or manifest["rig_sha256"] != contract["mjcf_sha256"]
             or manifest["joint_names"] != [joint["name"] for joint in joints]
@@ -46,9 +50,10 @@ def load_bank(directory, split, contract, *, include_sources=False):
         raise ValueError("fallen reset bank does not match the active rig or ordering")
     path = directory / f"{split}.npz"
     info = manifest["splits"][split]
-    if sha256(path.read_bytes()).hexdigest() != info["sha256"]:
+    payload = path.read_bytes()
+    if sha256(payload).hexdigest() != info["sha256"]:
         raise ValueError("fallen reset split does not match its manifest")
-    with np.load(path, allow_pickle=False) as archive:
+    with np.load(BytesIO(payload), allow_pickle=False) as archive:
         qpos, posture = archive["qpos"], archive["posture"]
         if include_sources:
             frames = archive["walking_frame"]

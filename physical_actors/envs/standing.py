@@ -299,6 +299,8 @@ class StandingEnv(VecEnv):
         self.scene.reset()
         if self.cfg.perturbed_starts:
             self.reset_poses[self.start_stage] = self._build_trial_poses([seed], self.start_stage)
+        if self.push_rng is not None:
+            self.push_rng.manual_seed(Random(f"push:{seed}").getrandbits(63))
         self.reset_all(yaw=self.reset_qpos.new_tensor([yaw]), trial_seeds=[seed],
                        observation_noise_trial=observation_noise_trial)
 

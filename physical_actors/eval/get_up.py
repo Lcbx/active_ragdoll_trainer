@@ -1,6 +1,7 @@
 """Replay paired get-up trials from held-out settled fallen states."""
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import replace
 from importlib.metadata import version
 import json
@@ -10,6 +11,7 @@ import numpy as np
 
 from physical_actors.actors.humanoid.genesis import genesis_session
 from physical_actors.checkpoints import file_sha256, load_checkpoint
+from physical_actors.eval.outcomes import finish_replay
 from physical_actors.eval.standing import check_contract
 from physical_actors.refs.fallen import POSTURES
 from physical_actors.tasks.get_up import CONTRACT_VERSION, EPISODE_SECONDS
@@ -33,6 +35,10 @@ def select_rows(postures, frames, count, seed):
 
 
 def _rollout(env, policy, *, passive=False):
+    return finish_replay(get_up_steps(env, policy, passive=passive))
+
+
+def get_up_steps(env, policy, *, passive=False):
     import torch
 
     obs = env.get_observations()
@@ -41,7 +47,7 @@ def _rollout(env, policy, *, passive=False):
     peak_progress = torch.zeros_like(returns)
     longest = torch.zeros_like(env.episode_length_buf)
     outcomes = torch.zeros_like(longest)
-    for _ in range(env.max_episode_length):
+    for step in range(env.max_episode_length):
         actions = zero if policy is None else policy(obs)
         obs, rewards, done, extras = env.step(actions, passive=passive, auto_reset=False)
         sample = extras["get_up"]
@@ -53,6 +59,8 @@ def _rollout(env, policy, *, passive=False):
         peak_progress = torch.maximum(peak_progress, sample["torso_progress"])
         if env.finished.all():
             break
+        if step + 1 < env.max_episode_length:
+            yield
     names = ("timeout", "success", "invalid_action", "simulator_fault")
     return [dict(outcome=names[result], seconds=steps * env.dt, reward=reward,
                  longest_hold_s=hold * env.dt, peak_torso_progress=progress)
@@ -73,14 +81,13 @@ def _summary(trials, controllers):
     return summary
 
 
-def evaluate(bank, *, split, backend, seed, per_posture, checkpoint=None):
-    import torch
+@contextmanager
+def get_up_session(bank, *, split, backend, seed, num_envs, checkpoint=None, viewer_options=None,
+                   expected_manifest_sha256=None):
     from rsl_rl.models import MLPModel
 
     from physical_actors.envs.get_up import GetUpEnv
 
-    if split not in ("val", "test") or per_posture < 1:
-        raise ValueError("use a held-out split and a positive trial count per posture")
     loaded = load_checkpoint(checkpoint) if checkpoint is not None else None
     versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib", "torch", "tensordict")}
     cfg = StandingConfig(episode_seconds=EPISODE_SECONDS)
@@ -97,19 +104,14 @@ def evaluate(bank, *, split, backend, seed, per_posture, checkpoint=None):
         wide_leg_targets = get_up.get("wide_leg_targets", False)
         wide_ankle_targets = get_up.get("wide_ankle_targets", False)
 
-    with genesis_session(backend, seed=seed) as gs, torch.inference_mode():
+    with genesis_session(backend, seed=seed) as gs:
         if backend == "gpu" and gs.backend == gs.cpu:
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
-        env = GetUpEnv(replace(cfg, num_envs=per_posture * len(POSTURES)), bank, split=split, seed=seed,
+        env = GetUpEnv(replace(cfg, num_envs=num_envs), bank, split=split, seed=seed,
                        contract_version=contract_version, wide_leg_targets=wide_leg_targets,
-                       wide_ankle_targets=wide_ankle_targets)
-        rows = select_rows(env.postures, env.walking_frames, per_posture, seed)
-        if len(rows) != env.num_envs:
-            raise ValueError("requested more starts per posture than the split contains")
-        trials = [dict(row=row, posture=POSTURES[env.postures[row]], walking_frame=int(env.walking_frames[row]),
-                       source="walking_fall" if env.walking_frames[row] >= 0 else "relaxed_drop", controllers={})
-                  for row in rows]
-        controllers = dict.fromkeys(CONTROLLERS)
+                       wide_ankle_targets=wide_ankle_targets, viewer_options=viewer_options,
+                       expected_manifest_sha256=expected_manifest_sha256)
+        policy = None
         if loaded is not None:
             check_contract(env.contract, loaded.contract)
             ppo = identity["ppo"]
@@ -118,7 +120,45 @@ def evaluate(bank, *, split, backend, seed, per_posture, checkpoint=None):
                 raise ValueError("expected a get-up PPO MLP with proprioceptive observations")
             model = MLPModel(env.get_observations(), ppo["obs_groups"], "actor", env.num_actions, **options)
             model.load_state_dict(loaded.state["actor_state_dict"], strict=True)
-            controllers["policy"] = model.to(env.device).eval()
+            policy = model.to(env.device).eval()
+            neutral = identity.get("experimental_neutral_motors", ())
+            if neutral:
+                policy = _neutral_motor_policy(model, env.contract["joints"], neutral)
+        yield env, policy, loaded, versions, gs.backend.name
+
+
+def _neutral_motor_policy(model, joints, neutral):
+    import torch
+
+    ordered = [joint["name"] for joint in joints]
+    indices = [ordered.index(name) for name in neutral]
+
+    def policy(obs):
+        actions = model(obs)
+        selected = actions[:, indices]
+        actions[:, indices] = torch.where(selected.isfinite(), 0, selected)
+        return actions
+
+    return policy
+
+
+def evaluate(bank, *, split, backend, seed, per_posture, checkpoint=None):
+    import torch
+
+    if split not in ("val", "test") or per_posture < 1:
+        raise ValueError("use a held-out split and a positive trial count per posture")
+    with torch.inference_mode(), get_up_session(
+        bank, split=split, backend=backend, seed=seed, num_envs=per_posture * len(POSTURES), checkpoint=checkpoint,
+    ) as (env, policy, loaded, versions, resolved_backend):
+        rows = select_rows(env.postures, env.walking_frames, per_posture, seed)
+        if len(rows) != env.num_envs:
+            raise ValueError("requested more starts per posture than the split contains")
+        trials = [dict(row=row, posture=POSTURES[env.postures[row]], walking_frame=int(env.walking_frames[row]),
+                       source="walking_fall" if env.walking_frames[row] >= 0 else "relaxed_drop", controllers={})
+                  for row in rows]
+        controllers = dict.fromkeys(CONTROLLERS)
+        if loaded is not None:
+            controllers["policy"] = policy
         for name, policy in controllers.items():
             env.reset_trials(rows)
             results = _rollout(env, policy, passive=name == "passive")
@@ -129,9 +169,9 @@ def evaluate(bank, *, split, backend, seed, per_posture, checkpoint=None):
         env.reset_trials(rows, upright=True)
         upright = _rollout(env, None)
         report = dict(split=split, sample_seed=seed, bank=str(bank),
-                      bank_manifest_sha256=file_sha256(bank / "manifest.json"), backend=gs.backend.name, versions=versions,
+                      bank_manifest_sha256=file_sha256(bank / "manifest.json"), backend=resolved_backend, versions=versions,
                       contract=env.contract["get_up"], rig_sha256=env.contract["mjcf_sha256"],
-                      control_dt_s=env.dt, episode_seconds=cfg.episode_seconds, trials=trials,
+                      control_dt_s=env.dt, episode_seconds=env.cfg.episode_seconds, trials=trials,
                       upright_sanity=_summary([{"controllers": {"neutral_pd": row}} for row in upright], ("neutral_pd",)),
                       overall=_summary(trials, controllers),
                       by_posture={name: _summary([row for row in trials if row["posture"] == name], controllers)

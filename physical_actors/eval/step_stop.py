@@ -8,7 +8,7 @@ from random import Random
 
 from physical_actors.checkpoints import file_sha256
 from physical_actors.eval.gates import STAGE_SUCCESS_FRACTION
-from physical_actors.eval.outcomes import OUTCOME_NAMES, PENDING, SURVIVED, outcome_codes
+from physical_actors.eval.outcomes import OUTCOME_NAMES, PENDING, SURVIVED, finish_replay, outcome_codes
 from physical_actors.eval.standing import SPLIT_STARTS, scenarios, standing_session
 from physical_actors.tasks import step_stop
 from physical_actors.tasks.standing import START_STAGES
@@ -27,6 +27,14 @@ def _replay(env, policy, onsets, cue_steps, after_steps, forward_axis, *, collec
 
     count = env.num_envs // 2
     requested = torch.arange(env.num_envs, device=env.device) < count
+    return finish_replay(cue_steps_replay(env, policy, onsets, cue_steps, after_steps, forward_axis,
+                                         requested=requested, collect_trace=collect_trace, steps=steps))
+
+
+def cue_steps_replay(env, policy, onsets, cue_steps, after_steps, forward_axis, *, requested,
+                     collect_trace=False, steps=1, live=False):
+    import torch
+
     if env.cfg.forward_commands:
         env.move_steps[:, 0] = onsets
         env.move_steps[:, 1] = onsets + cue_steps
@@ -44,13 +52,15 @@ def _replay(env, policy, onsets, cue_steps, after_steps, forward_axis, *, collec
     obs = env.get_observations()
     zero = torch.zeros_like(env.previous_action)
     zero_speed = torch.zeros_like(onsets, dtype=env.neutral.dtype)
-    for step in range(int(end.max().item())):
+    step_options = {"update_visualizer": False} if live else {}
+    horizon = int(end.max().item())
+    for step in range(horizon):
         active = (outcome == PENDING) & (step < end)
         if not active.any():
             break
         command = env.commands[:, 1] if env.cfg.forward_commands else zero_speed
         obs, _, done, extras = env.step(torch.where(active[:, None], policy(obs), zero), collect_step=True,
-                                        collect_metrics=True, auto_reset=False)
+                                        collect_metrics=True, auto_reset=False, **step_options)
         metrics = extras["standing_metrics"]
         sample = extras["step_sample"]
         fault, invalid = metrics["simulation_fault"], metrics["invalid_action"]
@@ -76,6 +86,8 @@ def _replay(env, policy, onsets, cue_steps, after_steps, forward_axis, *, collec
             frame = torch.cat((sample["lowest"], forward - tracker.origin, sample["contact"], sample["load"],
                                quiet[:, None], command[:, None]), dim=1)
             traces.append(torch.where((active & ~fault & ~invalid)[:, None], frame, torch.nan))
+        if step + 1 < horizon and (not live or (outcome == PENDING).any()):
+            yield
     success = prequiet & (outcome == SURVIVED) & tracker.completed_landings() & retained & settled
     quiet_control = prequiet & (outcome == SURVIVED) & quiet_without_cue & ~tracker.landings.any(dim=1)
     return {

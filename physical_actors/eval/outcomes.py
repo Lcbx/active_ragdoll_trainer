@@ -1,4 +1,4 @@
-"""Outcome codes shared by batched standing and step-and-stop replay."""
+"""Outcome codes and completion for task replay."""
 
 PENDING, SURVIVED, FELL, SIMULATION_FAULT, INVALID_ACTION = range(5)
 OUTCOME_NAMES = ("active", "survived", "fell", "simulation_fault", "invalid_action")
@@ -10,3 +10,12 @@ def outcome_codes(fault, invalid, survived):
     return torch.where(fault, SIMULATION_FAULT, torch.where(
         invalid, INVALID_ACTION, torch.where(survived, SURVIVED, FELL)
     ))
+
+
+def finish_replay(replay):
+    """Run a stepwise replay to completion and return its outcome."""
+    while True:
+        try:
+            next(replay)
+        except StopIteration as finished:
+            return finished.value
