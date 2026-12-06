@@ -4489,3 +4489,216 @@ each held standing on 0/12 settled validation starts. Neutral PD held
 standing on all 12 upright sanity starts. The checkpoint, training
 examples, test starts and reports are in
 `build/p4b-crouch-probe/ankle-imitation-v1`.
+
+#### P4b crouch imitation replay diagnosis
+
+The frozen actor and gain-4.0 controller replayed the 147 saved seed-912
+starts on CUDA. Both runs began with identical simulator poses,
+actor observations and predictions. At every control step the two
+controllers proposed actions for the current state, and the simulator
+applied the actions from the controller assigned to that rollout.
+The scripted controller again held on 147/147 and the learned actor
+on 0/147.
+
+On scripted trajectories the aggregate action RMSE was 0.0069 in
+normalized action units. At reset the median per-trial RMSE was 0.049,
+with a median 5.2-degree error in the ankle pitch targets. At the second
+control step (0.017 seconds), median RMSE dropped to 0.013 on scripted
+states and rose to 0.066 on learned states. At 0.05 seconds it was 0.0063
+on scripted states and 0.269 on learned states. Both feet had contact
+in all trials of both runs at that sample. The median first fore-aft
+center-of-mass offset difference above 2 cm was at 0.083 seconds. The
+median first difference in foot contact flags was at 0.10 seconds.
+
+The 18 previous-action channels that stayed at zero in the
+demonstrations include the chest, head, arms and hip yaw and roll.
+On the learned trajectories the median largest normalized magnitude
+among these channels was 3.5 at the second step and 26 at 0.05 seconds.
+On the same starts, zeroing those 18 observation entries before actor
+inference reduced median action RMSE at 0.05 seconds from 0.269 to
+0.034, but produced zero one-second holds. Keeping the same 18 motors
+at neutral reduced that error to 0.030 and produced 10/147 holds.
+The motor intervention also kept their previous-action entries at
+zero, since the environment records the commands it applies.
+Across the four runs there were no simulator faults or invalid actions.
+
+The previous-action feedback accounts for much of the early error
+growth. The first command already had a measurable ankle error, and
+neither intervention met the replay gate. The next imitation pilot
+should sample more resets and early control steps, add scripted
+labels from early learner-visited states on training seeds, and test
+on new perturbations. Keep the 18 motors at neutral as a comparison
+for this crouch pilot. The replays used the same three fixed-heading
+crouches. Their checkpoint identity, traces and results are in
+`build/p4b-crouch-probe/imitation-diagnosis-v1` and
+`build/p4b-crouch-probe/imitation-diagnosis-ablation-v1`.
+
+#### P4b crouch imitation refit
+
+The refit used 32,269 samples from full scripted trajectories and
+4,704 scripted labels from states reached after one to eight actions
+by the frozen actor on training seeds 45 and 46. Half of the
+learner-visited samples came from the frozen actor with the 18 motors
+held at neutral. Reset samples counted eight times and all other
+samples in the first eight steps counted four times. Both variants
+used the same examples, initialization seed, MLP architecture and
+25-epoch Adam schedule. The full actor controlled all 26 motors.
+The neutral variant trained with those 18 previous-action entries
+zeroed and held the corresponding motors at neutral during replay.
+
+The paired CUDA evaluation used seed 913, with 144 new perturbations
+of the same three fixed-heading crouches and three shared nominal
+starts. The replay gate required a one-second hold on all three
+nominal trials and at least 18/24 in each of the six perturbation groups.
+
+| Controller | One-second holds | Trials with any qualifying standing step | Median action RMSE at 0.05 s | Median action RMSE at 0.20 s |
+| --- | ---: | ---: | ---: | ---: |
+| Scripted | 147/147 | 147/147 | 0 | 0 |
+| Original actor | 0/147 | 0/147 | 0.276 | 0.783 |
+| Original actor with 18 motors kept neutral | 6/147 | 103/147 | 0.026 | 0.030 |
+| Full refit | 0/147 | 0/147 | 0.0052 | 0.035 |
+| Neutral-motor refit | 0/147 | 0/147 | 0.0055 | 0.030 |
+
+Action RMSE compares the applied normalized commands with scripted
+commands sampled on the same live state. The original actor and the
+two refits ran without simulator faults or invalid actions, as did
+the other two controllers. Both refits reduced early error, then
+their error rose by 0.20 seconds, beyond the 0.133-second collection
+window. Only the scripted controller cleared the gate.
+The experimental neutral variant requires the replay adapter to
+enforce neutral outputs. Reports, checkpoints, starts and samples
+are in `build/p4b-crouch-probe/imitation-refit-v1`.
+
+Use paired scripted handoffs to locate the recoverable interval after
+the early learner samples before collecting more training labels.
+
+#### P4b crouch handoff replay
+
+The two frozen refits replayed the same 147 seed-913 starts on CUDA.
+Each trial began with learner motor commands and switched to the
+gain-4.0 scripted controller without changing the simulator state.
+The controller used the original episode clock to choose its rise
+phase. The switch state matched the uninterrupted learner replay
+within numerical tolerance. The original 3.5-second trial budget
+was scored separately from a full 3.5 seconds of scripted control
+after the switch.
+
+| Learner control before switch | Full refit holds | Neutral-motor refit holds | Both clear the gate |
+| --- | ---: | ---: | --- |
+| 0, 4, 8, 12 or 16 steps (up to 0.267 s) | 147/147 at each switch | 147/147 at each switch | Yes |
+| 24 steps (0.40 s) | 143/147 | 143/147 | Yes |
+| 27 steps (0.45 s) | 145/147 | 144/147 | Yes |
+| 30 steps (0.50 s) | 138/147 | 144/147 | Yes |
+| 33 steps (0.55 s) | 90/147 | 98/147 | No |
+| 36 steps (0.60 s) | 36/147 | 40/147 | No |
+| 60 steps (1.00 s) | 4/147 | 2/147 | No |
+| 90 steps (1.50 s) | 1/147 | 0/147 | No |
+| 120 steps (2.00 s) | 0/147 | 1/147 | No |
+| Uninterrupted learner | 0/147 | 0/147 | No |
+
+The extra time changed the counts only at the two-second switch,
+from zero to three for the full refit and from one to two for
+the neutral-motor refit.
+
+At 0.55 seconds every trial still had both foot contact flags set
+and no non-foot ground contact. Median center of mass relative to
+the midpoint of the foot colliders in world Y was +2.02 cm on misses
+and −0.09 cm on recoveries for the full refit. The corresponding
+neutral-motor medians were +1.81 cm and −0.37 cm. Some individual
+starts recovered at a later sampled switch after missing an earlier
+one, so the gate crossing describes the cohort.
+
+On the identical switch states, restarting the scripted rise phase
+at 0.60 seconds raised recovery from 36 to 119 and from 40 to 103
+for the full and neutral-motor refits, respectively. Both still
+missed the per-cohort gate. At 0.50 seconds restarting the phase
+reduced the counts to 130 and 123, below the gate for both.
+Recovery depends on the scripted transition as well as the handoff
+state. No replay reported a simulator fault or invalid action.
+
+The reports and switch states are in
+`build/p4b-crouch-probe/imitation-handoffs-v2` and
+`build/p4b-crouch-probe/imitation-handoffs-restart-v1`.
+
+#### P4b extended crouch imitation refit
+
+On CUDA, the two frozen refits each drove 147 starts on training
+seeds 48 and 49. From steps 1 through 30 the gain-4 scripted controller
+labeled the live states using the original episode clock. The resulting
+17,640 new examples included 12,936 after the previous eight-step window.
+Both fresh fits used the new examples and all 36,973 prior examples.
+Reset samples received eight copies and the new learner samples four.
+The architecture, initialization seed and 25-epoch Adam schedule
+were unchanged. The larger corpus raised the number of optimizer
+updates per epoch. The neutral variant used the same 18-motor adapter
+as the earlier refit.
+
+On seed 914, all five controllers started from the same three nominal
+poses and 144 fresh perturbations. Earlier and new perturbations were
+checked for overlap in pose and horizontal velocity. The learned
+controllers ran autonomously throughout the 3.5-second trials.
+
+| Controller | Nominal holds | 184 pose / moving | 185 pose / moving | 186 pose / moving | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scripted | 3/3 | 24 / 24 | 24 / 24 | 24 / 24 | 147/147 |
+| Previous full | 0/3 | 0 / 0 | 0 / 0 | 0 / 0 | 0/147 |
+| Previous neutral | 0/3 | 0 / 0 | 0 / 0 | 0 / 0 | 0/147 |
+| Extended full | 0/3 | 7 / 10 | 9 / 8 | 4 / 3 | 41/147 |
+| Extended neutral | 2/3 | 24 / 19 | 20 / 18 | 15 / 18 | 116/147 |
+
+Each perturbed group contains 24 trials. The neutral refit met the
+18/24 threshold in five of six groups. It missed the deepest nominal
+start and nine pose-only starts from that crouch. Six of those nine
+pose-only misses never registered a qualifying standing step. Across
+all starts the full and neutral refits registered at least one such
+step on 125 and 131 trials, respectively.
+
+At 0.50 s the median applied action RMSE against the scripted command
+on the live state fell from 0.456 for each previous refit to 0.041 for
+the full refit and 0.040 for the neutral refit. At 1.00 s the new
+refits' errors rose to 0.149 and 0.102. All replays had zero simulator
+faults and invalid actions. Neither learned controller cleared the
+gate. The reports, starts, samples and checkpoints are in
+`build/p4b-crouch-probe/imitation-extended-v1`.
+
+#### P4b extended refit handoffs
+
+The extended neutral-motor refit replayed the same 147 seed-914 starts.
+Each switch used the gain-4 scripted controller with the original
+episode clock. The simulator state matched the uninterrupted replay
+within 1e-6 at every switch. Recovery counts use the same 3.5-second
+budget. The uninterrupted policy and the controller scripted from
+reset reproduced the earlier outcomes trial by trial.
+
+| Learner control before switch | Deepest nominal | Deepest pose only | Deepest pose and velocity | Total holds |
+| --- | ---: | ---: | ---: | ---: |
+| 0 s | 1/1 | 24/24 | 24/24 | 147/147 |
+| 0.133 s | 1/1 | 24/24 | 24/24 | 147/147 |
+| 0.20 s | 0/1 | 24/24 | 24/24 | 146/147 |
+| 0.267 s | 0/1 | 20/24 | 23/24 | 141/147 |
+| 0.50 s | 0/1 | 20/24 | 21/24 | 138/147 |
+| 0.65 s | 0/1 | 19/24 | 21/24 | 135/147 |
+| 0.80 s | 0/1 | 19/24 | 21/24 | 132/147 |
+| 1.00 s | 0/1 | 19/24 | 21/24 | 132/147 |
+| 1.20 s | 0/1 | 19/24 | 21/24 | 132/147 |
+| Uninterrupted learner | 0/1 | 15/24 | 18/24 | 116/147 |
+
+Step 8 (0.133 s) was the latest sampled switch to recover the
+deepest nominal start. At step 12 (0.20 s), the deepest nominal
+start was the only miss. All nine deepest pose-only misses
+recovered at step 12, including the six that never registered a
+qualifying standing step under uninterrupted learner control.
+At step 16, four of those six no longer recovered. Five of the
+nine deepest pose-only misses recovered at 0.50 s.
+Four of those five still recovered at 1.20 s, the last sampled
+switch. Adding a full 3.5 seconds of scripted control after the
+switch gave the same recovery counts.
+
+The deepest pose-only misses had a median center of mass 4.81 cm
+along world Y from the foot collider midpoint at 0.50 s, compared
+with 1.82 cm among the learner holds. At 1.00 s the medians were
+7.94 cm and −0.18 cm. These are associations on the matched
+replay panel. All trials ran without simulator faults or invalid
+actions. The reports and matched states are in
+`build/p4b-crouch-probe/imitation-extended-handoffs-early-v1`
+and `build/p4b-crouch-probe/imitation-extended-handoffs-v1`.
