@@ -104,7 +104,8 @@ def reset_fall(env, poses, kicks, modes):
 
 def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_residual_rad=None, leg_gain_scales=(),
                lateral_leg_gain=None, controller=None, comparison_policy=None, observe_motion=None,
-               observe_targets=None, return_trace=False, adjust_policy_targets=None, prepare_passive=None):
+               observe_targets=None, return_trace=False, adjust_policy_targets=None, prepare_passive=None,
+               comparison_targets=None):
     """Advance paired trials or a pre-reset controller group, with optional raw trace output.
 
     The diagnostic target callback receives active row IDs and joint targets in
@@ -130,7 +131,11 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
     groups = dict(zip(modes, ids.reshape(len(modes), count), strict=True))
     passive_ids, neutral_ids, policy_ids = (groups.get(name, ids[:0]) for name in CONTROLLERS)
     comparison_ids = groups.get(COMPARISON_MODE, ids[:0])
-    policy_groups = ((policy, policy_ids, neutral_residual_rad), (comparison_policy, comparison_ids, None))
+    def primary_targets(actions):
+        return fall_position_targets(env, actions, neutral_residual_rad)
+
+    policy_groups = ((policy, policy_ids, primary_targets),
+                     (comparison_policy, comparison_ids, comparison_targets or env._position_targets))
     driven_ids = ids[len(passive_ids):]
     lateral_ids = groups.get(LATERAL_LEG_MODE, ids[:0])
     soft_legs = [(groups[name], scale) for name, scale in scaled_modes.items() if name in groups]
@@ -167,8 +172,8 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
             if live and handoff_fault.any():
                 return {"outcome": "simulation_fault"}
             neutral_ids = neutral_ids[~handoff_fault[neutral_ids]]
-            policy_groups = [(actor, group[~handoff_fault[group]], residual)
-                             for actor, group, residual in policy_groups if len(group)]
+            policy_groups = [(actor, group[~handoff_fault[group]], decode)
+                             for actor, group, decode in policy_groups if len(group)]
             soft_leg_ids = []
             for group, scale in soft_legs:
                 group = group[~handoff_fault[group]]
@@ -194,13 +199,13 @@ def fall_steps(env, policy, poses, kicks, passive_steps, steps, *, neutral_resid
             if any(len(group) for _, group, _ in policy_groups):
                 samples = min(tick, env.cfg.decimation) if tick == passive_steps else env.cfg.decimation
                 obs = env._observations(forces / samples, contact)
-                for actor, group, residual in policy_groups:
+                for actor, group, decode in policy_groups:
                     if len(group):
                         raw_actions = actor(obs[group])
                         finite = raw_actions.isfinite().all(dim=1)
                         invalid_action[group] |= ~finite
                         actions = torch.where(finite[:, None], raw_actions.clamp(-1, 1), 0)
-                        targets = fall_position_targets(env, actions, residual)
+                        targets = decode(actions)
                         if adjust_policy_targets is not None:
                             targets = adjust_policy_targets(group, targets)
                         if observe_targets is not None:

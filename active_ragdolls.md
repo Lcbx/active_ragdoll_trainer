@@ -109,8 +109,56 @@ The first warm-start PPO pilot kept P1a's observations, motor targets,
 and native floor. After 100 updates it recovered on 3 of 18 later
 takeovers, compared with 2 for each standing baseline. It retained both
 baseline recoveries and all 128 quiet-standing trials. None of its
-validation recoveries included a load-bearing step. The stage gate
-remains open. [Original-observation pilot](physical_actors/actors/humanoid/README.md#moving-handoff-ppo-with-the-original-observations)
+validation recoveries included a load-bearing step.
+[Original-observation pilot](physical_actors/actors/humanoid/README.md#moving-handoff-ppo-with-the-original-observations)
+
+At the same budget, adding contact and ground-relative inputs recovered
+on 2 of 18 later handoffs and held all 128 quiet starts. Both pilots
+recovered on the same 5 of 19 earlier handoffs. Only the
+original-observation pilot had a stepping recovery there.
+[Contact and ground observation pilot](physical_actors/actors/humanoid/README.md#moving-handoff-ppo-with-contact-and-ground-observations)
+
+With limb positions and velocities, the matched pilot recovered on 3 of
+18 later handoffs and held all 128 quiet starts. It recovered from one
+moving Walking pose and lost the original pilot's right-kick recovery.
+Both pilots recovered with a load-bearing step on the same earlier
+forward kick and had no stepping recovery on the later panel.
+[Limb observation pilot](physical_actors/actors/humanoid/README.md#moving-handoff-ppo-with-limb-observations)
+
+Widening the leg targets with the existing torque caps gave the frozen
+P1a weights one stepping recovery on the later panel and 3 of 18 upright
+recoveries. After PPO, the same kick still produced a stepping recovery,
+and overall recovery dropped to 2 of 18. Both wide policies retained
+all 128 quiet starts. The subsequent stepping experiments use this
+wider mapping.
+[Wider leg-target pilot](physical_actors/actors/humanoid/README.md#moving-handoff-ppo-with-wider-leg-targets)
+
+The motor-verified bank adds 21 starts across four kick directions, both
+support legs, and four Walking poses at the 2- and 8-tick takeovers. On
+each start, the frozen parent failed and bounded motor corrections
+produced a load-bearing step and a sustained upright hold. The optional
+pool takes 25% of resets and quiet starts retain 25%.
+[Motor-verified training handoffs](physical_actors/actors/humanoid/README.md#motor-verified-step-training-handoffs)
+
+At the matched budget, the new reset mix improved later upright recovery
+to 4 of 18, compared with 2 for wider-leg PPO and 3 for original PPO.
+It retained all 128 quiet starts and made no qualifying step on the
+later panel. Keep it as the upright-recovery reference. The Stage 2
+stepping criterion remains open.
+[Step-bank PPO pilot](physical_actors/actors/humanoid/README.md#moving-handoff-ppo-with-motor-verified-step-starts)
+
+Imitation with one refit on learner states made qualifying steps in
+4 of 18 later trials and held all 128 quiet starts. It achieved no final
+upright hold on the later panel and no stepping recovery on the 21
+training starts. Step-bank PPO remains the upright-recovery reference.
+[Step imitation pilot](physical_actors/actors/humanoid/README.md#moving-handoff-imitation-of-verified-steps)
+
+Next, check whether a stabilizing controller can complete the recovery
+from learner states after touchdown and load transfer. Use training-only
+handoffs to gather those states and test short motor corrections where
+the standing controller cannot settle. Train from successful post-step
+rollouts before widening the reset curriculum. Reserve the independent
+action panel for confirmation.
 
 Warm-start PPO from P1a with the current network. Mix quiet starts with
 recoverable kicks and moving handoffs near the measured boundary.

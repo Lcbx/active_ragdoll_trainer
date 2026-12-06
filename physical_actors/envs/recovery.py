@@ -7,17 +7,20 @@ import torch
 from physical_actors.envs.fall import enable_motors
 from physical_actors.envs.standing import StandingEnv
 from physical_actors.tasks.recovery import (
-    FAILURE_LIMITS, QUIET_UP, RESET_WEIGHTS, REWARD_WEIGHTS, SUPPORT_BW, recovery_terms, training_pools,
+    FAILURE_LIMITS, QUIET_UP, RESET_WEIGHTS, REWARD_WEIGHTS, STEP_RESET_WEIGHTS, SUPPORT_BW,
+    recovery_terms, step_training_cases, training_pools,
 )
 from physical_actors.tasks.standing import RECOVERY_SPEED_MPS, RECOVERY_WINDOW_S
 
 
 class RecoveryEnv(StandingEnv):
-    def __init__(self, cfg, report, seed):
+    def __init__(self, cfg, report, seed, *, recovery_observations=False, limb_observations=False,
+                 wide_leg_targets=False, step_bank=None):
         if any((cfg.perturbed_starts, cfg.domain_randomization, cfg.observation_noise, cfg.forward_commands,
                 cfg.push_schedule, cfg.sustained_settling)):
             raise ValueError("recovery requires the nominal standing policy contract")
-        super().__init__(cfg)
+        super().__init__(cfg, recovery_observations=recovery_observations, limb_observations=limb_observations,
+                         wide_leg_targets=wide_leg_targets)
         if (report["panel"] != "moving_handoff_development_v2"
                 or report["rig_sha256"] != self.contract["mjcf_sha256"]
                 or report["joints"] != [j["name"] for j in self.contract["joints"]]
@@ -25,9 +28,21 @@ class RecoveryEnv(StandingEnv):
                 or report["physics_dt_s"] != cfg.physics_dt or self.contract["solver_substeps"] != 1):
             raise ValueError("development report does not match the recovery rig or physics")
         pools = training_pools(report["cases"])
+        self.reset_mix = RESET_WEIGHTS
+        if step_bank is not None:
+            if (not wide_leg_targets or step_bank.get("wide_bounds_rad") != self.wide_leg_limits.tolist()
+                    or step_bank.get("rig_sha256") != report["rig_sha256"]
+                    or step_bank.get("joints") != report["joints"] or step_bank.get("feet") != report["feet"]
+                    or step_bank.get("physics_dt_s") != cfg.physics_dt or step_bank.get("control_dt_s") != self.dt
+                    or step_bank.get("solver_substeps") != 1 or step_bank.get("floor_friction") != 1.0
+                    or step_bank.get("episode_seconds") != cfg.episode_seconds
+                    or step_bank.get("failure_limits") != FAILURE_LIMITS):
+                raise ValueError("step bank does not match the recovery rig, physics, or wider leg targets")
+            pools["step"] = step_training_cases(step_bank)
+            self.reset_mix = STEP_RESET_WEIGHTS
         self.reset_counts = {name: len(rows) for name, rows in pools.items()}
         rows = [row for group in pools.values() for row in group]
-        self.reset_weights = self.neutral.new_tensor([RESET_WEIGHTS[name] / len(group)
+        self.reset_weights = self.neutral.new_tensor([self.reset_mix[name] / len(group)
                                                      for name, group in pools.items() for _ in group])
         self.reset_poses = self.neutral.new_tensor([row["handoff_qpos"] for row in rows])
         self.reset_velocity = self.neutral.new_tensor([row["handoff_dof_velocity"] for row in rows])

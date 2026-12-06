@@ -3,7 +3,7 @@ import pytest
 
 from physical_actors.eval.handoff import development_cases, frozen_state_error, load_bearing_steps, score_motion
 from physical_actors.eval.handoff_actions import action_batches, action_cases, mirrored
-from physical_actors.tasks.recovery import VALIDATION_TICKS, training_pools
+from physical_actors.tasks.recovery import STEP_TRAINING_PANEL, VALIDATION_TICKS, step_training_cases, training_pools
 
 
 def test_handoff_step_requires_post_takeover_placement_and_sustained_load():
@@ -115,3 +115,18 @@ def test_recovery_training_excludes_validation_timing_and_airborne_family():
     }
     assert all(row["passive_steps"] != VALIDATION_TICKS and row["family"] != "air_to_ground"
                for rows in pools.values() for row in rows)
+
+
+def test_recovery_step_bank_requires_training_only_verified_saves():
+    row = dict(id="step-2", passive_steps=2, family="action_pose", parent={"outcome": "timeout"},
+               correction={"outcome": "foot_only_recovery", "load_bearing_steps": [{"foot": "foot_l"}]})
+    report = dict(panel=STEP_TRAINING_PANEL, split="train", cases=[row])
+    assert step_training_cases(report) == [row]
+    invalid_rows = ([row, row], [row | dict(passive_steps=VALIDATION_TICKS)],
+                    [row | dict(parent={"outcome": "foot_only_recovery"})],
+                    [row | dict(correction=row["correction"] | dict(load_bearing_steps=[]))])
+    for rows in invalid_rows:
+        with pytest.raises(ValueError, match="distinct verified saves"):
+            step_training_cases(report | dict(cases=rows))
+    with pytest.raises(ValueError, match="training-only"):
+        step_training_cases(report | dict(split="test"))

@@ -9,11 +9,14 @@ TRAIN_TICKS = (2, 8)
 VALIDATION_TICKS = 16
 EPISODE_SECONDS = 4.0
 SUPPORT_BW = 0.1
+STEP_TRAINING_PANEL = "motor_verified_step_training_v1"
 RESET_WEIGHTS = {"quiet": 0.25, "kick": 0.30, "action_pose": 0.30, "single_support": 0.15}
+STEP_RESET_WEIGHTS = {"quiet": 0.25, "kick": 0.20, "action_pose": 0.20, "single_support": 0.10, "step": 0.25}
 REWARD_WEIGHTS = {"upright_support": 0.6, "settling_progress": 0.6, "hold": 1.5, "pose": 0.15,
                   "slip": -0.08, "action_rate": -0.05, "heavy_body_load": -0.12, "failure": -5.0}
 FAILURE_LIMITS = {"pelvis_height_m": 0.32, "head_height_m": 0.35, "torso_tilt_deg": 80.0}
 QUIET_UP = cos(radians(RECOVERY_TILT_DEG))
+ACTOR_OBSERVATION_GROUPS = {"recovery": "obs_recovery", "limbs": "obs_limbs"}
 
 
 def training_pools(cases):
@@ -32,6 +35,20 @@ def training_pools(cases):
     if any(not pool for pool in pools.values()):
         raise ValueError("the development report must supply every recovery reset pool")
     return pools
+
+
+def step_training_cases(report):
+    if report.get("panel") != STEP_TRAINING_PANEL or report.get("split") != "train":
+        raise ValueError("a training-only motor-verified step bank is required")
+    rows = report["cases"]
+    outcomes = ("foot_only_recovery", "recovered_after_nonfoot_contact")
+    if (not rows or len({row["id"] for row in rows}) != len(rows)
+            or any(row["passive_steps"] not in TRAIN_TICKS or row["family"] not in ("off_balance", "action_pose")
+                   or row["parent"]["outcome"] not in ("timeout", "settled_landing")
+                   or row["correction"]["outcome"] not in outcomes
+                   or not row["correction"]["load_bearing_steps"] for row in rows)):
+        raise ValueError("step bank must contain distinct verified saves at training timings")
+    return rows
 
 
 def recovery_terms(*, up, speed, support, nonfoot, streak, pose_error, slip, action_change, body_load, failed):

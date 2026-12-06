@@ -120,7 +120,7 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
     import genesis as gs
     import torch
 
-    from physical_actors.envs.fall import fall_position_targets, screened_poses
+    from physical_actors.envs.fall import screened_poses
 
     checkpoint, comparison = load_checkpoint(checkpoint), load_checkpoint(comparison)
     if action_panel is None:
@@ -146,11 +146,18 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
         passive_steps = batch[0]["passive_steps"]
         trials = [(seed + i % count, 0.) for i in range(count * len(MODES))]
         with standing_session(trials, checkpoint=checkpoint, ankle_feedback=False, episode_seconds=seconds,
-                              backend=backend, scenario="nominal", batch_dofs_info=True) as (
+                              backend=backend, scenario="nominal", batch_dofs_info=True,
+                              recovery_observations="obs_recovery" in comparison.contract,
+                              limb_observations="obs_limbs" in comparison.contract) as (
                                   env, policy, _, versions, _):
             if env.contract["solver_substeps"] != 1 or env.cfg.forward_commands:
                 raise ValueError("moving handoffs require a standing policy and one solver substep")
-            other_policy = standing_actor(env, comparison, versions, scenario_override=True)
+            other_policy = standing_actor(env, comparison, versions, scenario_override=True,
+                                          paired_target_mapping=True)
+            comparison_wide = "wide_leg_targets" in comparison.contract
+            comparison_targets = partial(env._position_targets, wide_leg_targets=comparison_wide)
+            wide_modes = {mode for mode, wide in (("policy", env.wide_leg_targets), (COMPARISON_MODE, comparison_wide))
+                          if wide}
             dt = env.cfg.physics_dt
             steps = ceil(seconds / dt)
             prepare_passive = None
@@ -179,10 +186,15 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
             tilt_up = poses.new_empty(shape)
             saturation = torch.empty(shape, dtype=torch.float32, device=env.device)
             unit = torch.ones_like(env.neutral)
-            lower = fall_position_targets(env, -unit, None)
-            upper = fall_position_targets(env, unit, None)
-            bound_hits, target_count, clipped_actions, action_count = torch.zeros(
-                (4, env.num_envs), dtype=torch.long, device=env.device)
+            lower = env._position_targets(-unit).expand(env.num_envs, -1).clone()
+            upper = env._position_targets(unit).expand_as(lower).clone()
+            comparison_start = MODES.index(COMPARISON_MODE) * count
+            lower[comparison_start:] = comparison_targets(-unit)
+            upper[comparison_start:] = comparison_targets(unit)
+            bound_hits, target_count, clipped_actions, action_count, widened_targets = torch.zeros(
+                (5, env.num_envs), dtype=torch.long, device=env.device)
+            original_lower = env._position_targets(-unit, wide_leg_targets=False)
+            original_upper = env._position_targets(unit, wide_leg_targets=False)
 
             def observe(tick, sample, torso, motor_force):
                 centers, lowest = env.foot_geometry()
@@ -192,21 +204,25 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
                 saturation[tick] = (motor_force.abs() >= 0.95 * env.realized_caps).float().mean(dim=1)
 
             def observe_targets(group, targets, raw_actions):
-                at_bound = ((targets - lower).abs() <= 1e-6) | ((targets - upper).abs() <= 1e-6)
+                at_bound = ((targets - lower[group]).abs() <= 1e-6) | ((targets - upper[group]).abs() <= 1e-6)
                 bound_hits[group] += at_bound.sum(dim=1)
                 target_count[group] += env.num_actions
                 if raw_actions is not None:
                     clipped_actions[group] += (raw_actions.abs() > 1).sum(dim=1)
                     action_count[group] += env.num_actions
+                    if wide_modes:
+                        outside_original = (targets < original_lower - 1e-6) | (targets > original_upper + 1e-6)
+                        widened_targets[group] += outside_original.sum(dim=1)
 
             with torch.inference_mode():
                 loads, velocities, _, invalid, fault, qpos, qvel, error, _, _ = finish_replay(fall_steps(
                     env, policy, poses, kicks, passive_steps, steps, leg_gain_scales=(SOFT_LEG_GAIN,),
                     comparison_policy=other_policy, observe_motion=observe, observe_targets=observe_targets,
-                    prepare_passive=prepare_passive))
+                    prepare_passive=prepare_passive, comparison_targets=comparison_targets))
             motion = tuple(tensor.cpu().numpy() for tensor in (positions, clearance, loads_bw, tilt_up, saturation))
             bound_hits, target_count = bound_hits.tolist(), target_count.tolist()
             clipped_actions, action_count = clipped_actions.tolist(), action_count.tolist()
+            widened_targets = widened_targets.tolist()
             names = env.contract["links"]
             root_speed = np.linalg.norm(velocities[1:, :, 0], axis=2)
             for i, case in enumerate(batch):
@@ -236,6 +252,10 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
                             bound_hits[col] / target_count[col] if target_count[col] else None)
                         result["action_clip_fraction"] = (
                             clipped_actions[col] / action_count[col] if action_count[col] else None)
+                        if mode in wide_modes:
+                            leg_target_count = target_count[col] // env.num_actions * len(env.leg_joints)
+                            result["outside_original_leg_target_fraction"] = (
+                                widened_targets[col] / leg_target_count if leg_target_count else None)
                         for step in result["load_bearing_steps"]:
                             step["foot"] = names[env.feet[step["foot"]]]
                         result["post_handoff_loads"] = _phase(

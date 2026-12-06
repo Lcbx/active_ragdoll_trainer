@@ -28,12 +28,28 @@ def _pack_observations(terms, values):
                       for name, _, _, _, scale in terms], dim=1)
 
 
+LIMB_HEADING_MIN_PROJECTION = 0.1
+WIDE_LEG_ACTION_ANCHOR = 0.75
+
+
+def _pelvis_yaw_axes(quat, local_axes):
+    axes = transform_by_quat(local_axes.expand(quat.shape[0], -1, -1), quat[:, None])
+    right, forward = axes[..., :2].unbind(dim=1)
+    forward_length = forward.norm(dim=1, keepdim=True)
+    fallback = torch.stack((-right[:, 1], right[:, 0]), dim=1)
+    heading = torch.where(forward_length >= LIMB_HEADING_MIN_PROJECTION, forward, fallback)
+    forward = heading / heading.norm(dim=1, keepdim=True).clamp_min(1e-6)
+    right = torch.stack((forward[:, 1], -forward[:, 0]), dim=1)
+    return right, forward
+
+
 class StandingEnv(VecEnv):
     """Flat-ground task. Genesis must be initialized before construction."""
 
     def __init__(self, cfg: StandingConfig, *, initial_yaw=None, start_stage=0, pose_bank_seed=None,
                  trial_seeds=None, trial_count=None, viewer_options=None, observation_noise_trial=None,
-                 batch_dofs_info=False, actor_link_contacts=False):
+                 batch_dofs_info=False, actor_link_contacts=False, recovery_observations=False,
+                 limb_observations=False, wide_leg_targets=False):
         if cfg.num_envs < 1 or not isfinite(cfg.illegal_contact_seconds) or cfg.illegal_contact_seconds <= 0:
             raise ValueError("positive batch size, timing and decimation are required")
         self.dt, self.max_episode_length = cfg.episode_timing()
@@ -51,6 +67,7 @@ class StandingEnv(VecEnv):
                (cfg.settling_speed_mps, cfg.settling_tilt_deg, cfg.settling_window_s)):
             raise ValueError("settling speed, tilt and duration must be finite and positive")
         self.cfg = cfg
+        self.wide_leg_targets = wide_leg_targets
         self.device = gs.device
         self.num_envs = cfg.num_envs
         if cfg.step_and_stop and not cfg.forward_commands:
@@ -98,9 +115,9 @@ class StandingEnv(VecEnv):
             return torch.tensor([joint[key] for joint in joints], device=self.device)
 
         self.neutral = joint_values("neutral")
-        foot_bodies = {body.name: body for body in humanoid_v0() if body.name in semantics["feet"]}
-        self.foot_offsets = self.neutral.new_tensor([foot_bodies[name].offset for name in semantics["feet"]])
-        self.foot_half_extents = self.neutral.new_tensor([foot_bodies[name].size for name in semantics["feet"]])
+        bodies = {body.name: body for body in humanoid_v0()}
+        self.foot_offsets = self.neutral.new_tensor([bodies[name].offset for name in semantics["feet"]])
+        self.foot_half_extents = self.neutral.new_tensor([bodies[name].size for name in semantics["feet"]])
         self.action_scale = joint_values("action_scale")
         self.low, self.high = joint_values("limits").unbind(dim=1)
         self.caps = joint_values("torque_cap")
@@ -142,6 +159,22 @@ class StandingEnv(VecEnv):
             self.negative_scale = self.positive_scale = self.action_scale
             # Preserve the contract hash of the original symmetric mapping.
             del task["directional_action_scale"]
+        names = [joint["name"] for joint in joints]
+        self.leg_joints = [i for i, name in enumerate(names) if name.startswith(("thigh_", "shin_", "foot_"))]
+        original_limits = torch.stack([self._position_targets(sign * torch.ones_like(self.neutral),
+                                                              wide_leg_targets=False) for sign in (-1, 1)])
+        wide_limits = original_limits.clone()
+        for i in self.leg_joints:
+            name = names[i]
+            if name.startswith("shin_"):
+                wide_limits[0, i] = self.neutral[i] - 0.40
+            else:
+                extent = 0.50 if name.startswith("thigh_") and name.endswith("_x") else 0.32
+                wide_limits[:, i] = self.neutral[i] + self.neutral.new_tensor([-extent, extent])
+        wide_limits[0] = torch.minimum(wide_limits[0], original_limits[0])
+        wide_limits[1] = torch.maximum(wide_limits[1], original_limits[1])
+        self.wide_leg_limits = wide_limits.clamp(self.low + cfg.action_margin_rad, self.high - cfg.action_margin_rad)
+        self.wide_leg_extension = self.wide_leg_limits - original_limits
         self.pose_weight = torch.tensor([
             0.3 if joint["body"] == semantics["head"] or "_arm_" in joint["body"] else 1.0
             for joint in joints
@@ -221,8 +254,42 @@ class StandingEnv(VecEnv):
             "obs_term_fields": ["name", "dim", "frame", "unit_before_scaling", "scale"],
             "noise": False, "task": task, "reward_weights": self.reward_weights,
         }
+        if self.wide_leg_targets:
+            self.contract["wide_leg_targets"] = self.wide_leg_target_contract()
         link_contact_group = "obs_actor" if actor_link_contacts else "obs_critic_extra"
         self.contract[link_contact_group].append(["link_ground_contact", self.n_links, "ground", "flag", 1.0])
+        self.recovery_observations = recovery_observations
+        if recovery_observations:
+            self.contract["obs_recovery"] = [
+                ["link_ground_contact", self.n_links, "ground", "flag", 1.0],
+                ["mean_upward_foot_load", len(self.feet), "world", "body weights", 1.0],
+                ["pelvis_chest_clearance", 2, "world Z above plane", "m", 1.0],
+                ["ground_up", 3, "chest", "unit vector", 1.0],
+            ]
+        self.limb_observations = limb_observations
+        if limb_observations:
+            forearms = [bodies[name] for name in ("lower_arm_l", "lower_arm_r")]
+            names = [*semantics["feet"], *(body.name for body in forearms)]
+            self.limb_links = [self.robot.get_link(name).idx_local for name in names]
+            offsets = [bodies[name].offset for name in semantics["feet"]]
+            # The distal end of the forearm capsule's centerline.
+            for body in forearms:
+                x, y, z = body.offset
+                offsets.append((x, y, z - body.size[1]))
+            self.limb_offsets = self.neutral.new_tensor(offsets)
+            self.limb_heading_axes = self.neutral.new_tensor([[1., 0., 0.], [0., 1., 0.]])
+            self.contract["obs_limbs"] = {
+                "version": 1,
+                "points": [{"link": name, "link_local_offset_m": list(offset)}
+                           for name, offset in zip(names, offsets, strict=True)],
+                "axes": ["right", "forward", "world_up"],
+                "heading": "project pelvis +Y; below min_projection rotate projected pelvis +X toward +Y by 90 degrees",
+                "min_projection": LIMB_HEADING_MIN_PROJECTION,
+                "terms": [
+                    ["point_position_relative_to_pelvis_origin", 3 * len(names), "pelvis yaw", "m", 1.0],
+                    ["world_point_velocity", 3 * len(names), "pelvis yaw", "m/s", 1.0],
+                ],
+            }
         if cfg.forward_commands:
             self.contract["locomotion"] = command_contract
         if initial_yaw is not None:
@@ -500,7 +567,8 @@ class StandingEnv(VecEnv):
         inverse = inv_quat(root_quat)
         velocity = self.robot.get_links_vel([self.root])[:, 0]
         angular = self.robot.get_links_ang([self.root])[:, 0]
-        height = self.robot.get_links_pos([self.root])[:, 0, 2:3]
+        root_position = self.robot.get_links_pos([self.root])[:, 0]
+        height = root_position[:, 2:3]
         link_contact = contact.float()
         actor = _pack_observations(self.contract["obs_actor"], {
             "root_angular_velocity": transform_by_quat(angular, inverse),
@@ -523,7 +591,36 @@ class StandingEnv(VecEnv):
         if self.cfg.domain_randomization:
             critic_values.update(zip(DOMAIN_RANGES, self.domain.split(1, dim=1), strict=True))
         critic_extra = torch.cat([critic_values[term[0]] for term in self.contract["obs_critic_extra"]], dim=1)
-        return TensorDict({"actor": actor, "critic_extra": critic_extra}, batch_size=[self.num_envs])
+        observations = {"actor": actor, "critic_extra": critic_extra}
+        if self.recovery_observations:
+            chest_height = self.robot.get_links_pos([self.torso])[:, 0, 2:3]
+            chest_quat = self.robot.get_links_quat([self.torso])[:, 0]
+            weight = self.weight_n * self.domain[:, 1:2] if self.cfg.domain_randomization else self.weight_n
+            observations["recovery"] = _pack_observations(self.contract["obs_recovery"], {
+                "link_ground_contact": link_contact,
+                "mean_upward_foot_load": forces[:, self.feet, 2].clamp_min(0) / weight,
+                "pelvis_chest_clearance": torch.cat((height, chest_height), dim=1),
+                "ground_up": transform_by_quat(-self.gravity_dir.expand_as(velocity), inv_quat(chest_quat)),
+            })
+        if self.limb_observations:
+            observations["limbs"] = self._limb_features(root_position, root_quat)
+        return TensorDict(observations, batch_size=[self.num_envs])
+
+    def _limb_features(self, root_position, root_quat):
+        links = self.limb_links
+        xyz = self.robot.get_links_pos(links)
+        offset = transform_by_quat(self.limb_offsets.expand_as(xyz), self.robot.get_links_quat(links))
+        position = xyz + offset - root_position[:, None]
+        velocity = (self.robot.get_links_vel(links, ref=gs.link_ref_frame.link_origin)
+                    + torch.linalg.cross(self.robot.get_links_ang(links), offset))
+        right, forward = _pelvis_yaw_axes(root_quat, self.limb_heading_axes)
+
+        def in_yaw_frame(vectors):
+            horizontal = vectors[..., :2]
+            return torch.stack(((horizontal * right[:, None]).sum(dim=-1),
+                                (horizontal * forward[:, None]).sum(dim=-1), vectors[..., 2]), dim=-1).flatten(1)
+
+        return torch.cat((in_yaw_frame(position), in_yaw_frame(velocity)), dim=1)
 
     def _with_observation_noise(self, obs):
         if self.cfg.observation_noise:
@@ -540,10 +637,21 @@ class StandingEnv(VecEnv):
     def get_observations(self):
         return self.observations
 
-    def _position_targets(self, clipped_actions):
+    def wide_leg_target_contract(self):
+        return dict(version=1, anchor_abs_action=WIDE_LEG_ACTION_ANCHOR, limits_rad=self.wide_leg_limits.tolist())
+
+    def _position_targets(self, clipped_actions, *, wide_leg_targets=None):
         scale = torch.where(clipped_actions < 0, self.negative_scale, self.positive_scale)
         margin = self.cfg.action_margin_rad
-        return (self.neutral + clipped_actions * scale).clamp(self.low + margin, self.high - margin)
+        targets = (self.neutral + clipped_actions * scale).clamp(self.low + margin, self.high - margin)
+        wide_leg_targets = self.wide_leg_targets if wide_leg_targets is None else wide_leg_targets
+        if wide_leg_targets:
+            lower, upper = self.wide_leg_extension
+            extension = torch.where(clipped_actions < 0, lower, upper)
+            # Keep the warm-start mapping in the center while opening the same limits as the motor witness.
+            travel = (clipped_actions.abs() - WIDE_LEG_ACTION_ANCHOR).clamp_min(0) / (1 - WIDE_LEG_ACTION_ANCHOR)
+            targets = targets + travel * extension
+        return targets
 
     def foot_geometry(self):
         """Return world-space collider centers and lowest box points."""

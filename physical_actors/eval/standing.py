@@ -14,6 +14,7 @@ from statistics import mean
 from physical_actors.checkpoints import Checkpoint, load_checkpoint
 from physical_actors.envs.disturbance import apply_link_forces
 from physical_actors.eval.outcomes import FELL, OUTCOME_NAMES, SURVIVED, finish_replay, outcome_codes
+from physical_actors.tasks.recovery import ACTOR_OBSERVATION_GROUPS
 from physical_actors.tasks.standing import (
     DOMAIN_RANGES, LEGACY_SETTLING_RAMP, RECOVERY_SPEED_MPS, RECOVERY_TILT_DEG, RECOVERY_WINDOW_S,
     START_STAGES, PushSchedule, StandingConfig,
@@ -282,7 +283,8 @@ def _rollout(env, policy, trials, **options):
         return finish_replay(rollout_steps(env, policy, trials, **options))
 
 
-def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_policy=False):
+def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_policy=False,
+                   paired_target_mapping=False):
     """Load a frozen standing actor against an existing evaluation scene."""
     from rsl_rl.models import MLPModel
 
@@ -296,11 +298,23 @@ def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_p
         recorded.pop("fall_protection", None)
     if recorded["task"].get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & recorded["task"].keys():
         recorded["task"].update(LEGACY_SETTLING_RAMP)
-    check_contract(env.contract, recorded, scenario_override=scenario_override)
+    current = env.contract.copy()
+    if paired_target_mapping:
+        if "wide_leg_targets" in recorded:
+            current["wide_leg_targets"] = env.wide_leg_target_contract()
+        else:
+            current.pop("wide_leg_targets", None)
+    expected_groups = ["actor"]
+    for group, key in ACTOR_OBSERVATION_GROUPS.items():
+        if key in recorded:
+            expected_groups.append(group)
+        else:
+            current.pop(key, None)
+    check_contract(current, recorded, scenario_override=scenario_override)
     model_cfg = dict(identity["ppo"]["actor"])
     groups = identity["ppo"]["obs_groups"]
     actor_type = model_cfg.pop("class_name")
-    if (groups["actor"] != ["actor"] or actor_type not in ("MLPModel", CUE_RESIDUAL_ACTOR)
+    if (groups["actor"] != expected_groups or actor_type not in ("MLPModel", CUE_RESIDUAL_ACTOR)
             or model_cfg["distribution_cfg"]["class_name"] != "GaussianDistribution"
             or model_cfg.get("network_cfg") is not None):
         raise ValueError("expected the nominal standing MLP with proprioceptive actor observations")
@@ -317,7 +331,8 @@ def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_p
 @contextmanager
 def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, backend, scenario, viewer_options=None,
                      start_stage=None, observation_noise_trial=None, allow_fall_policy=False,
-                     batch_dofs_info=False, training_settings=False):
+                     batch_dofs_info=False, training_settings=False, recovery_observations=False,
+                     limb_observations=False):
     """Open the same policy and simulator for live playback and batched evaluation."""
     import genesis as gs
     from physical_actors.envs.standing import StandingEnv
@@ -326,6 +341,8 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
     cfg = StandingConfig()
     if checkpoint is not None:
         loaded = checkpoint if isinstance(checkpoint, Checkpoint) else load_checkpoint(checkpoint)
+        recovery_observations |= "obs_recovery" in loaded.contract
+        limb_observations |= "obs_limbs" in loaded.contract
         task = dict(loaded.contract["task"])
         if task.get("sustained_settling") and not LEGACY_SETTLING_RAMP.keys() & task.keys():
             task.update(LEGACY_SETTLING_RAMP)
@@ -355,7 +372,9 @@ def standing_session(trials, *, checkpoint, ankle_feedback, episode_seconds, bac
         env = StandingEnv(cfg, initial_yaw=[yaw for _, yaw in trials], start_stage=start_stage,
                           trial_seeds=[seed for seed, _ in trials], trial_count=SPLIT_SIZE,
                           viewer_options=viewer_options, observation_noise_trial=observation_noise_trial,
-                          batch_dofs_info=batch_dofs_info)
+                          batch_dofs_info=batch_dofs_info, recovery_observations=recovery_observations,
+                          limb_observations=limb_observations,
+                          wide_leg_targets=checkpoint is not None and "wide_leg_targets" in loaded.contract)
         policy = None
         policy_name = "zero_action"
         if checkpoint is not None:

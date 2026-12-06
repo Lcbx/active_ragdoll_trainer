@@ -4998,3 +4998,294 @@ the same 5 of 19 trials as P1a, with one qualifying recovery step
 versus P1a's three. P1b recovered on 6 of 19. The pilot and P1a both
 missed the two single-support starts. The pilot's 0.27 m forward-kick
 step occurred on a start where P1a also stepped and recovered.
+
+### Moving-handoff PPO with contact and ground observations
+
+The matched seed-43 pilot appends 20 actor inputs. They are the 13
+ground-contact flags in the recorded link order, the two mean upward foot
+loads in body weights in foot order, pelvis and chest link-origin heights
+above the flat plane, and world up in the chest frame. Genesis uses world Z
+for height. Contact flags indicate any upward sample above the standing
+threshold over the control interval. Archive resets reconstruct only the
+last stored foot loads and their flags. The remaining flags start at zero
+until the first live physics sample. Handoff evaluation uses the live
+contact history before and after takeover.
+
+The actor keeps its original observation statistics and weights. The new
+columns of the first layer start at zero so the warm-start policy mean
+is preserved. The critic uses the original inputs and starts fresh in
+both pilots. The larger actor changes the initialization RNG draws, so
+the fresh critic weights need not match despite the same seed. The reset
+mixture, reward, floor, motor settings, and training budget are the same
+as in the original-observation pilot.
+
+```powershell
+python -m physical_actors.train.recovery --backend gpu --warm-start build/p1a/seed-0/model_149.pt --development build/moving-handoff/paired-development-v2.json --output build/recovery/p1a-contact-ground-seed-43 --recovery-observations
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 16 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-original-obs-seed-43/model_99.pt --comparison build/recovery/p1a-contact-ground-seed-43/model_99.pt --output build/recovery/contact-ground-later-handoff-cpu-v1.json
+python -m physical_actors.eval.standing --backend cpu --scenario nominal --split val --episodes 128 --checkpoint build/recovery/p1a-contact-ground-seed-43/model_99.pt --output build/recovery/quiet-contact-ground-cpu-v1.json
+```
+
+Training completed 100 updates and 1,228,800 transitions.
+All updates reported zero simulator faults and invalid actions. Both CPU
+handoff panels reproduced the archived takeover poses and velocities
+exactly, as well as every original-observation controller result.
+
+| Metric | Original observations | Contact and ground observations |
+|---|---:|---:|
+| Later handoff upright recovery | 3/18 | 2/18 |
+| Later handoff upright recovery with a step | 0/18 | 0/18 |
+| Earlier handoff upright recovery | 5/19 | 5/19 |
+| Earlier handoff upright recovery with a step | 1/19 | 0/19 |
+| Quiet standing with final supported hold | 128/128 | 128/128 |
+| Mean quiet standing tilt | 2.39° | 2.72° |
+
+The contact and ground pilot retained the forward and left 0.25 m/s
+recoveries at the later takeover and lost the right kick recovery. Both
+stepped once on the same later action-pose case and ended in a settled
+landing. The original policy stepped to recover from the earlier forward
+kick, and the contact and ground pilot recovered on that case with zero
+qualifying steps. The earlier panel includes training starts. The
+independent motor-action test panel remains reserved. This comparison
+uses one training seed.
+
+### Moving-handoff PPO with limb observations
+
+The limb variant appends 24 inputs to the original actor. It records
+pelvis-relative position and world point velocity for the left and right
+foot collider centers and the distal endpoints of the left and right
+forearm capsule centerlines. Each term lists the four points in that
+order, with right, forward and up components per point. Point velocity
+includes the link origin velocity and the angular contribution at the
+point offset. The up axis is world Z. Heading follows the horizontal
+projection of pelvis forward. Below a projection length of 0.1, rotate
+the projected pelvis right axis 90 degrees toward forward to derive heading.
+The checkpoint records the link names, offsets, frame, units and scale.
+
+Training uses the same reset mixture, reward, floor, motor settings and
+budget. The original observation weights and statistics are copied, the
+added columns start at zero, and the critic uses the original inputs.
+As with the contact and ground comparison, the larger actor changes
+initialization draws for the fresh critic.
+
+```powershell
+python -m physical_actors.train.recovery --backend gpu --warm-start build/p1a/seed-0/model_149.pt --development build/moving-handoff/paired-development-v2.json --output build/recovery/p1a-limb-obs-seed-43 --limb-observations
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 16 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-original-obs-seed-43/model_99.pt --comparison build/recovery/p1a-limb-obs-seed-43/model_99.pt --output build/recovery/limb-obs-later-handoff-cpu-v1.json
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 8 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-original-obs-seed-43/model_99.pt --comparison build/recovery/p1a-limb-obs-seed-43/model_99.pt --output build/recovery/limb-obs-eight-tick-cpu-v1.json
+python -m physical_actors.eval.standing --backend cpu --scenario nominal --split val --episodes 128 --checkpoint build/recovery/p1a-limb-obs-seed-43/model_99.pt --output build/recovery/quiet-limb-obs-cpu-v1.json
+```
+
+Training completed 100 updates and 1,228,800 transitions with zero
+reported simulator faults or invalid actions. Both CPU handoff panels
+exactly reproduced the archived takeover states and original-policy
+results.
+
+| Metric | Original observations | Limb observations |
+|---|---:|---:|
+| Later handoff upright recovery | 3/18 | 3/18 |
+| Later handoff upright recovery with a step | 0/18 | 0/18 |
+| Earlier handoff upright recovery | 5/19 | 5/19 |
+| Earlier handoff upright recovery with a step | 1/19 | 1/19 |
+| Quiet standing with final supported hold | 128/128 | 128/128 |
+| Mean quiet standing tilt | 2.39° | 2.82° |
+
+The limb policy recovered from the later Walking frame 20 forward
+handoff at 0.35 m/s and timed out on the 0.25 m/s right kick that the
+original pilot recovered. Both stepped during recovery from the earlier
+0.25 m/s forward kick. The right foot traveled 0.32 m with limb inputs
+and 0.27 m with the original inputs. The earlier panel includes
+training starts. This comparison uses one training seed. The independent
+motor-action test panel remains reserved.
+
+### Moving-handoff PPO with wider leg targets
+
+This pilot keeps the original actor inputs, reset mixture, reward,
+floor, gains, torque caps, and training budget. It opens the target
+bounds used by the motor witness. Knee flexion reaches 0.40 rad from
+neutral, hip pitch reaches 0.50 rad in either direction, and the other
+hip and ankle axes reach at least 0.32 rad where the mechanical
+limits allow it. The original ranges are preserved if already wider.
+
+The checkpoint stores the ordered bounds in radians, with the lower
+row first, and the action breakpoint. Within ±0.75 the decoder gives
+the original targets. From that breakpoint to ±1 it adds the extra
+travel linearly. This keeps small corrections identical. The archived
+P1a policy already used actions in the expanded region, so the pilot
+also saves `warm_start.pt` before PPO. Paired replay gives each actor
+its own decoder and measures how often leg targets exceed the original
+range.
+
+```powershell
+python -m physical_actors.train.recovery --backend gpu --warm-start build/p1a/seed-0/model_149.pt --development build/moving-handoff/paired-development-v2.json --output build/recovery/p1a-wide-legs-seed-43 --wide-leg-targets
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 16 --reference build/walking-reference/walking.npz --checkpoint build/p1a/seed-0/model_149.pt --comparison build/recovery/p1a-wide-legs-seed-43/warm_start.pt --output build/recovery/wide-legs-warm-start-later-cpu-v1.json
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 8 --reference build/walking-reference/walking.npz --checkpoint build/p1a/seed-0/model_149.pt --comparison build/recovery/p1a-wide-legs-seed-43/warm_start.pt --output build/recovery/wide-legs-warm-start-eight-cpu-v1.json
+python -m physical_actors.eval.standing --backend cpu --scenario nominal --split val --episodes 128 --checkpoint build/recovery/p1a-wide-legs-seed-43/warm_start.pt --output build/recovery/quiet-wide-legs-warm-start-cpu-v1.json
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 16 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-original-obs-seed-43/model_99.pt --comparison build/recovery/p1a-wide-legs-seed-43/model_99.pt --output build/recovery/wide-legs-later-handoff-cpu-v1.json
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 8 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-original-obs-seed-43/model_99.pt --comparison build/recovery/p1a-wide-legs-seed-43/model_99.pt --output build/recovery/wide-legs-eight-tick-cpu-v1.json
+python -m physical_actors.eval.standing --backend cpu --scenario nominal --split val --episodes 128 --checkpoint build/recovery/p1a-wide-legs-seed-43/model_99.pt --output build/recovery/quiet-wide-legs-cpu-v1.json
+```
+
+Training completed 100 updates and 1,228,800 transitions with zero
+reported simulator faults or invalid actions. Both CPU handoff panels
+reproduced the archived takeover states and original-policy results
+exactly.
+
+| Metric | Frozen P1a | Original PPO | Wide warm start | Wide PPO |
+|---|---:|---:|---:|---:|
+| Later upright recovery | 2/18 | 3/18 | 3/18 | 2/18 |
+| Later upright recovery with a step | 0/18 | 0/18 | 1/18 | 1/18 |
+| Earlier upright recovery | 5/19 | 5/19 | 4/19 | 5/19 |
+| Earlier upright recovery with a step | 3/19 | 1/19 | 0/19 | 0/19 |
+| Quiet standing with final supported hold | 128/128 | 128/128 | 128/128 | 128/128 |
+| Mean quiet standing tilt | 2.54° | 2.39° | 2.57° | 2.58° |
+
+Both wider policies stepped and recovered on the same later 0.25 m/s
+forward kick. The warm start made one right-foot step of 0.32 m and the
+trained policy made two of 0.34 and 0.18 m. The warm start also recovered
+from the later Walking frame 20 forward handoff at 0.35 m/s. PPO lost
+that recovery and timed out on the 0.25 m/s right kick that the original
+PPO pilot recovered. On the later panel, the median share of leg target
+commands outside the original bounds was 27.5% at the warm start and
+14.3% after PPO. The earlier panel includes training starts. The
+comparison uses one training seed, with the independent motor-action
+test panel reserved.
+
+### Motor-verified step training handoffs
+
+The training bank searches 48 starts from nominal stance and Walking
+frames 6, 12, 23, and 27. It uses four cardinal kicks and releases the
+actor to the controller after 2 or 8 passive physics ticks. The later
+16-tick panel and independently generated action panel stay reserved for
+evaluation.
+
+The search uses capped PD motors and timed target corrections around the
+frozen P1a actor. CPU replay pairs the same takeover state with the frozen
+actor, the correction under wider bounds, and the same correction clamped
+to the original bounds. A row is accepted when the parent misses the final
+hold and a wider-range correction makes a qualifying step, stays within
+the training episode's failure limits, and holds upright at the end of
+four seconds. The corrections and clamped outcomes are archived alongside
+the pose, velocity, and foot loads at takeover.
+
+The eight-round GPU search followed by CPU verification retained 21
+starts from 48 candidates, with 10 saves at 2 ticks and 11 at 8 ticks.
+Fifteen use Walking poses. Kicks were backward on 8 starts, forward on
+6, right on 5, and left on 2. The first qualifying step used the left
+foot on 12 starts and the right on 9. All 21 corrections achieved a
+foot-only recovery. Clamping the same corrections to the original bounds
+gave 13 upright recoveries, including 4 with a qualifying step. The
+paired CPU trial states matched exactly at takeover. Restoring the saved
+poses and velocities directly on CPU and initializing the observation
+from the stored foot loads reproduced all 21 saves.
+
+`--wide-leg-targets --step-bank` samples the archived states for 25% of
+resets. The quiet pool retains 25%. The kick, action-pose, and single-support
+pools take 20%, 20%, and 10% respectively. The actor receives the usual
+observations and PPO reward. The archived corrections are available for
+future imitation. The run metadata records the exact bank snapshot hash.
+The two-update GPU integration run loaded all 21 starts and reported no
+simulator faults or invalid actions.
+
+```powershell
+python -m physical_actors.eval.handoff_training --output build/recovery/motor-step-training-v1.json
+python -m physical_actors.train.recovery --backend gpu --warm-start build/p1a/seed-0/model_149.pt --development build/moving-handoff/paired-development-v2.json --wide-leg-targets --step-bank build/recovery/motor-step-training-v1.json --output build/recovery/p1a-step-bank-seed-43
+```
+
+### Moving-handoff PPO with motor-verified step starts
+
+The matched pilot uses 512 environments and 100 PPO updates with 24
+steps per update, for 1,228,800 transitions at seed 43. The wider-leg
+pilot and the step-bank pilot start with identical actor and critic
+weights and normalization. They use the same decoder, reward, floor, and
+training budget. The step-bank mix changes the distribution of recovery
+starts while keeping quiet standing at 25%. All updates completed with
+zero simulator faults or invalid actions.
+
+The comparison uses each run's final checkpoint. The 16-tick panel
+checks later takeovers, the 8-tick panel is diagnostic, and the 128
+quiet trials check retained standing. The independent action panel is
+reserved for confirmation.
+
+```powershell
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 16 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-wide-legs-seed-43/model_99.pt --comparison build/recovery/p1a-step-bank-seed-43/model_99.pt --output build/recovery/step-bank-later-cpu-v1.json
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 8 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-wide-legs-seed-43/model_99.pt --comparison build/recovery/p1a-step-bank-seed-43/model_99.pt --output build/recovery/step-bank-eight-tick-cpu-v1.json
+python -m physical_actors.eval.standing --backend cpu --scenario nominal --split val --episodes 128 --checkpoint build/recovery/p1a-step-bank-seed-43/model_99.pt --output build/recovery/quiet-step-bank-cpu-v1.json
+```
+
+| Metric | Original PPO | Wide PPO | Step-bank PPO |
+|---|---:|---:|---:|
+| 16-tick upright recovery | 3/18 | 2/18 | 4/18 |
+| 16-tick upright recovery with a step | 0/18 | 1/18 | 0/18 |
+| 8-tick upright recovery | 5/19 | 5/19 | 5/19 |
+| 8-tick upright recovery with a step | 1/19 | 0/19 | 1/19 |
+| Quiet standing with final supported hold | 128/128 | 128/128 | 128/128 |
+| Mean quiet standing tilt | 2.39° | 2.58° | 2.61° |
+
+Both panels reproduced the prior takeover poses, velocities, and wide
+PPO scores exactly. At 16 ticks, the step-bank policy recovered from the
+0.25 m/s right kick and the 0.35 m/s left kick from Walking frame 9 that
+wide PPO missed. It held from the same forward kick as wide PPO but
+without a qualifying step. At 8 ticks, it made a 0.29 m right-foot step
+from the 0.25 m/s forward kick. The median share of later leg targets
+outside the original bounds rose from 14.3% to 22.8% with the bank.
+
+Direct CPU replay of the 21 archived training poses, velocities, and
+initial foot loads gave one upright hold for each wide policy within
+the training failure limits. The step-bank policy made no qualifying
+step on those starts. The verified motor corrections had stepped and
+held on all 21. At this budget and seed, the reset mix improved later
+upright recovery while leaving the stepping criterion open.
+
+### Moving-handoff imitation of verified steps
+
+The teacher starts from the 21 archived poses, velocities, and foot
+loads and replays the original P1a actor with the verified 0.6-second
+motor corrections. It reproduced all 21 load-bearing steps with an
+upright hold. The learner uses the existing wider-leg actor contract.
+Each motor target is inverted through that decoder and checked within
+2 microradians. The learner's previous-action input tracks the executed
+motor command. The teacher's previous-action input keeps the separate
+history used to find the original correction.
+
+The initial fit starts from the wider P1a checkpoint and samples
+corrected-prefix, settling, and quiet-standing examples in a 50/25/25
+mix. Quiet examples use 16 training yaw seeds and the frozen wider
+policy. Each fit uses 60 epochs of 32 batches of 256 with Adam at
+`1e-4`. After the first fit, one refit adds prefix observations from
+learner rollouts. The same teacher labels those live states at the
+corresponding episode step. The autonomous actor uses its usual
+proprioception throughout the rollout.
+
+```powershell
+python -m physical_actors.train.recovery_imitation --step-bank build/recovery/motor-step-training-v1.json --teacher build/p1a/seed-0/model_149.pt --warm-start build/recovery/p1a-wide-legs-seed-43/warm_start.pt --output build/recovery/step-imitation-seed-43
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 16 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-step-bank-seed-43/model_99.pt --comparison build/recovery/step-imitation-seed-43/model_1.pt --output build/recovery/step-imitation-later-cpu-v1.json
+python -m physical_actors.eval.handoff --backend cpu --passive-steps 8 --reference build/walking-reference/walking.npz --checkpoint build/recovery/p1a-step-bank-seed-43/model_99.pt --comparison build/recovery/step-imitation-seed-43/model_1.pt --output build/recovery/step-imitation-eight-tick-cpu-v1.json
+python -m physical_actors.eval.standing --backend cpu --scenario nominal --split val --episodes 128 --checkpoint build/recovery/step-imitation-seed-43/model_1.pt --output build/recovery/quiet-step-imitation-cpu-v1.json
+```
+
+The first fit used 756 corrected-prefix examples, 4,284 settling
+examples, and 3,840 quiet examples. The refit added 756 prefix examples.
+On the training handoffs, the initial fit held upright on 4 of 21 and
+the refit on 5 of 21. Neither held upright after a qualifying step.
+The initial fit stepped in three trials that crossed a training failure
+limit. The refit stepped from Walking frame 12 after an 8-tick takeover
+and a 0.42 m/s forward kick. It stayed within the training limits and
+timed out. Both fits held all 16 training quiet starts.
+
+| Metric | Step-bank PPO | Imitation refit |
+|---|---:|---:|
+| 16-tick upright recovery | 4/18 | 0/18 |
+| 16-tick trials with a qualifying step | 0/18 | 4/18 |
+| 16-tick upright recovery with a step | 0/18 | 0/18 |
+| 8-tick upright recovery | 5/19 | 1/19 |
+| 8-tick upright recovery with a step | 1/19 | 0/19 |
+| Quiet standing with final supported hold | 128/128 | 128/128 |
+| Mean quiet standing tilt | 2.61° | 2.50° |
+
+Both panels reproduced the prior poses, velocities, and step-bank PPO
+scores exactly. Three of the refit's four later steps came from moving
+Walking poses and touched down 0.31 to 0.53 seconds after takeover.
+Their first non-foot floor contacts came another 0.81 to 1.68 seconds
+later. The remaining step came late in the mild forward kick, which
+made only foot contacts before timing out.
+Step-bank PPO remains the upright-recovery reference. The independent
+action panel remains reserved.

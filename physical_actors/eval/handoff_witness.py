@@ -33,23 +33,18 @@ PREFIX_S = 0.6
 
 
 def target_limits(env):
-    margin = env.cfg.action_margin_rad
     names = [entry["name"] for entry in env.contract["joints"]]
-    original = torch.stack([env._position_targets(torch.full_like(env.neutral, sign)) for sign in (-1, 1)])
-    wide = original.clone()
-    legs = [i for i, name in enumerate(names) if name.startswith(("thigh_", "shin_", "foot_"))]
+    original = torch.stack([env._position_targets(torch.full_like(env.neutral, sign), wide_leg_targets=False)
+                            for sign in (-1, 1)])
     chest = [names.index(f"chest_{axis}") for axis in "xy"]
-    for i in legs:
-        part = names[i].split("_")[0]
-        if part == "shin":
-            wide[0, i] = env.neutral[i] - 0.40
-        else:
-            extent = (0.50 if names[i].endswith("_x") else 0.32) if part == "thigh" else 0.32
-            wide[:, i] = env.neutral[i] + env.neutral.new_tensor([-extent, extent])
-    wide[0] = torch.minimum(wide[0], original[0])
-    wide[1] = torch.maximum(wide[1], original[1])
-    wide = wide.clamp(env.low + margin, env.high - margin)
-    return original, wide, legs + chest
+    return original, env.wide_leg_limits, env.leg_joints + chest
+
+
+def interpolated_corrections(knots, control_dt):
+    knots = torch.cat((knots, torch.zeros_like(knots[:, :1])), dim=1)
+    return torch.nn.functional.interpolate(
+        knots.transpose(1, 2), size=round(PREFIX_S / control_dt), mode="linear", align_corners=True,
+    ).permute(2, 0, 1)
 
 
 def roll(env, parent, cases, knots, bounds, motors, seconds, *, observe_sample=None, leg_gain=None,
@@ -69,11 +64,7 @@ def roll(env, parent, cases, knots, bounds, motors, seconds, *, observe_sample=N
     target_min, target_max = torch.full_like(target_peak, torch.inf), torch.full_like(target_peak, -torch.inf)
     clipped = torch.zeros_like(target_peak)
     original_min, original_max = target_limits(env)[0]
-    residuals = knots.flatten(0, 1)
-    residuals = torch.cat((residuals, torch.zeros_like(residuals[:, :1])), dim=1)
-    residuals = torch.nn.functional.interpolate(
-        residuals.transpose(1, 2), size=round(PREFIX_S / env.dt), mode="linear", align_corners=True,
-    ).permute(2, 0, 1)
+    residuals = interpolated_corrections(knots.flatten(0, 1), env.dt)
     step = 0
 
     def targets(group, base):
@@ -173,11 +164,11 @@ def describe(trace, row, names, feet):
     )
 
 
-def search(env, parent, cases, original, wide, motors, rounds):
-    rng = torch.Generator(device=env.device).manual_seed(SEED)
+def search(env, parent, cases, original, wide, motors, rounds, *, seed=SEED, width=WIDTH):
+    rng = torch.Generator(device=env.device).manual_seed(seed)
     count = len(cases)
-    limits = torch.stack((original, wide)).repeat_interleave(WIDTH, dim=0).repeat(count, 1, 1)
-    shape = (count * 2, WIDTH, KNOTS, len(motors))
+    limits = torch.stack((original, wide)).repeat_interleave(width, dim=0).repeat(count, 1, 1)
+    shape = (count * 2, width, KNOTS, len(motors))
     spread = env.neutral.new_tensor([0.24 if i in motors[:-2] else 0.14 for i in motors])
     archive = env.neutral.new_zeros((count * 2, ELITES, KNOTS, len(motors)))
     history = []
@@ -186,36 +177,38 @@ def search(env, parent, cases, original, wide, motors, rounds):
         if iteration == 0:
             candidates = noise * spread
         else:
-            centers = archive[:, torch.arange(WIDTH, device=env.device) % ELITES]
+            centers = archive[:, torch.arange(width, device=env.device) % ELITES]
             scale = max(0.20, 1 - iteration / rounds)
             candidates = centers + scale * spread * noise
             candidates[:, :ELITES] = archive
         candidates[:, -1] = 0
         candidates = candidates.clamp(-0.65, 0.65)
-        trace = roll(env, parent, cases, candidates.reshape(count, 2 * WIDTH, KNOTS, -1),
+        trace = roll(env, parent, cases, candidates.reshape(count, 2 * width, KNOTS, -1),
                      limits, motors, 3.0)
-        values = torch.as_tensor(search_values(trace, env, cases[0]["passive_steps"]).reshape(count * 2, WIDTH),
+        values = torch.as_tensor(search_values(trace, env, cases[0]["passive_steps"]).reshape(count * 2, width),
                                  device=env.device)
         top = values.topk(ELITES, dim=1).indices
         archive = candidates[torch.arange(count * 2, device=env.device)[:, None], top]
-        wins = np.array([witness(row) for row in trace[0]]).reshape(count, 2, WIDTH).sum(axis=2)
+        wins = np.array([witness(row) for row in trace[0]]).reshape(count, 2, width).sum(axis=2)
         history.append(dict(max_score=values.amax(dim=1).reshape(count, 2).tolist(), step_saves=wins.tolist()))
         print(f"round {iteration + 1}/{rounds}: {history[-1]}", flush=True)
     return archive.reshape(count, 2, ELITES, KNOTS, -1), history
 
 
-def verify(env, parent, cases, archive, original, wide, motors, seconds):
+def verify(env, parent, cases, archive, original, wide, motors, seconds, *, observe_sample=None):
     zero = torch.zeros_like(archive[:, 0, :1])
     # Replay the wider-range candidates under both sets of target bounds.
     knots = torch.cat((zero, archive[:, 0], archive[:, 1], archive[:, 1]), dim=1)
     modes = ["parent"] + ["original"] * ELITES + ["wide"] * ELITES + ["wide_clamped"] * ELITES
     limits = torch.stack([wide if mode == "wide" else original for mode in modes]).repeat(len(cases), 1, 1)
-    trace = roll(env, parent, cases, knots, limits, motors, seconds)
+    trace = roll(env, parent, cases, knots, limits, motors, seconds, observe_sample=observe_sample)
     names = env.contract["links"]
     rows = [[dict(mode=mode, knots=knots[i, j].tolist(),
                   **describe(trace, i * len(modes) + j, names, env.feet))
              for j, mode in enumerate(modes)] for i in range(len(cases))]
-    return rows, trace[4]
+    state = trace[4]
+    state["handoff_foot_load_bw"] = trace[1][2][cases[0]["passive_steps"] - 1, ::len(modes)].tolist()
+    return rows, state
 
 
 def session(backend, count, seconds, checkpoint):

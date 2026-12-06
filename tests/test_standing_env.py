@@ -90,6 +90,114 @@ def test_recovery_reset_restores_velocity_and_distinguishes_timeout(genesis_cpu)
     assert env.episode_length_buf.tolist() == [0, 0]
 
 
+def test_wide_leg_targets_preserve_center_and_open_witness_bounds(genesis_cpu):
+    import torch
+
+    from physical_actors.envs.standing import StandingEnv
+    from physical_actors.eval.handoff_witness import target_limits
+
+    env = StandingEnv(StandingConfig(num_envs=1), wide_leg_targets=True)
+    original, wide, _ = target_limits(env)
+    actions = torch.linspace(-1, 1, 17, device=env.device)[:, None].expand(-1, env.num_actions)
+    decoded = env._position_targets(actions)
+    torch.testing.assert_close(decoded[[0, -1]], wide)
+    central = actions[2:-2]
+    assert torch.equal(decoded[2:-2], env._position_targets(central, wide_leg_targets=False))
+    assert (decoded.diff(dim=0) >= 0).all()
+    names = [joint["name"] for joint in env.contract["joints"]]
+    for side in ("l", "r"):
+        knee = next(i for i, name in enumerate(names) if name.startswith(f"shin_{side}_"))
+        assert (env.neutral[knee] - wide[0, knee]).item() == pytest.approx(0.40)
+        assert wide[1, knee] == original[1, knee]
+    assert torch.equal(wide[:, [i for i in range(env.num_actions) if i not in env.leg_joints]],
+                       original[:, [i for i in range(env.num_actions) if i not in env.leg_joints]])
+    assert env.contract["wide_leg_targets"]["limits_rad"] == wide.tolist()
+
+
+def test_recovery_observations_preserve_warm_start_and_allow_paired_policies(genesis_cpu):
+    from importlib.metadata import version
+
+    import torch
+    from genesis.utils.geom import transform_by_quat
+    from rsl_rl.models import MLPModel
+
+    from physical_actors.checkpoints import Checkpoint
+    from physical_actors.envs.standing import StandingEnv
+    from physical_actors.eval.standing import standing_actor
+    from physical_actors.train.recovery import _extend_actor_state
+    from physical_actors.train.standing import ppo_config
+
+    env = StandingEnv(StandingConfig(num_envs=2), recovery_observations=True, limb_observations=True)
+    forces = env.neutral.new_zeros((2, env.n_links, 3))
+    forces[:, env.feet, 2] = env.neutral.new_tensor([0.6, -0.1]) * env.weight_n
+    contact = forces[..., 2] > 0
+    contact[1, env.torso] = True
+    qpos = env.reset_qpos.expand(2, -1).clone()
+    qpos[1, 2] += 0.1
+    qpos[1, 3:7] = env.neutral.new_tensor([math.cos(0.2), 0, math.sin(0.2), 0])
+    env.robot.set_qpos(qpos)
+    obs = env.observations = env._observations(forces, contact)
+    flags, loads, heights, up = obs["recovery"].split((env.n_links, len(env.feet), 2, 3), dim=1)
+    torch.testing.assert_close(flags, contact.float())
+    torch.testing.assert_close(loads, env.neutral.new_tensor([[0.6, 0], [0.6, 0]]))
+    torch.testing.assert_close(heights, env.robot.get_links_pos([env.root, env.torso])[..., 2])
+    assert not torch.allclose(up[0], up[1])
+    chest_quat = env.robot.get_links_quat([env.torso])[:, 0]
+    torch.testing.assert_close(transform_by_quat(up, chest_quat), -env.gravity_dir.expand_as(up))
+
+    original_ppo = ppo_config(24)
+    model_cfg = {key: value for key, value in original_ppo["actor"].items() if key != "class_name"}
+    original = MLPModel(obs, original_ppo["obs_groups"], "actor", env.num_actions, **model_cfg)
+    original.update_normalization(obs)
+    versions = {name: version(name) for name in ("genesis-world", "rsl-rl-lib")}
+    for extension in ((), ("recovery",), ("limbs",), ("recovery", "limbs")):
+        ppo = ppo_config(24)
+        ppo["obs_groups"]["actor"].extend(extension)
+        contract = env.contract.copy()
+        for group in {"recovery", "limbs"} - set(extension):
+            del contract[f"obs_{group}"]
+        model = MLPModel(obs, ppo["obs_groups"], "actor", env.num_actions, **model_cfg)
+        model.load_state_dict(_extend_actor_state(model, original.state_dict()), strict=True)
+        state = dict(identity=dict(versions=versions, ppo=ppo), actor_state_dict=model.state_dict())
+        loaded = standing_actor(env, Checkpoint(None, state, contract), versions, scenario_override=False)
+        torch.testing.assert_close(loaded(obs), original(obs), atol=1e-6, rtol=1e-5)
+        assert loaded.obs_normalizer.count == original.obs_normalizer.count
+
+
+def test_limb_observations_preserve_yaw_and_measure_distal_velocity(genesis_cpu):
+    import torch
+    from genesis.utils.geom import transform_quat_by_quat
+
+    from physical_actors.envs.standing import StandingEnv
+
+    env = StandingEnv(StandingConfig(num_envs=4), limb_observations=True)
+    points = env.contract["obs_limbs"]["points"]
+    assert [point["link"] for point in points] == ["foot_l", "foot_r", "lower_arm_l", "lower_arm_r"]
+    qpos = env.reset_qpos.expand(4, -1).clone()
+    cos = math.sqrt(0.5)
+    turn = env.neutral.new_tensor([cos, 0, 0, cos])
+    qpos[1, 3:7] = turn
+    qpos[2, 3:7] = env.neutral.new_tensor([cos, cos, 0, 0])  # +Y points nearly straight up.
+    qpos[3, 3:7] = transform_quat_by_quat(qpos[2, 3:7], turn)
+    hinge = [j["name"] for j in env.contract["joints"]].index("lower_arm_l_x")
+    velocities = torch.zeros_like(env.robot.get_dofs_velocity())
+    velocities[:, env.dofs[hinge]] = 2.
+    env.robot.set_qpos(qpos)
+    env.robot.set_dofs_velocity(velocities)
+    forces = env.neutral.new_zeros((4, env.n_links, 3))
+    contact = forces[..., 2].bool()
+    features = env._observations(forces, contact)["limbs"].reshape(4, 2, 4, 3)
+    torch.testing.assert_close(features[0], features[1], atol=2e-6, rtol=0)
+    torch.testing.assert_close(features[2], features[3], atol=2e-6, rtol=0)
+    assert features.isfinite().all()
+    centers, _ = env.foot_geometry()
+    pelvis = env.robot.get_links_pos([env.root])
+    torch.testing.assert_close(features[::2, 0, :2], (centers - pelvis)[::2], atol=2e-6, rtol=0)
+    torch.testing.assert_close(features[0, 1, 2], env.neutral.new_tensor([0, 0.47, 0]), atol=2e-6, rtol=0)
+    torch.testing.assert_close(features[2, 1, 2], env.neutral.new_tensor([0, 0, 0.47]), atol=2e-6, rtol=0)
+    assert features[0, 1, [0, 1, 3]].count_nonzero() == 0
+
+
 @pytest.mark.parametrize("wide_leg,wide_ankle", [(True, False), (False, True), (True, True)])
 def test_get_up_wide_targets_match_recorded_directional_scales(genesis_cpu, monkeypatch, wide_leg, wide_ankle):
     import torch
