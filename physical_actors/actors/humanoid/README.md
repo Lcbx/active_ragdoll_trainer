@@ -28,7 +28,8 @@ MimicKit rig for the first recovery pilot. The training archive records
 the full physics state at takeover, rig identity, and foot loads. The
 CPU integration run produced 74 starts across all four reset pools and
 completed one PPO update for both standing and recovery. These runs
-verify the pipeline. Long-horizon standing and recovery are still unmeasured.
+verify the pipeline. The [standing and step feasibility pilot](#amp-standing-and-step-feasibility)
+below measures quiet holds and motor-driven recovery.
 AMP always uses directional PD offsets. The legacy `--directional-action-scale`
 flag has no effect on its checkpoint contract.
 
@@ -36,7 +37,7 @@ flag has no effect on its checkpoint contract.
 python -m physical_actors.actors.humanoid.smoke --backend cpu
 python -m physical_actors.train.standing build/amp-standing --backend gpu --envs 4096 --iterations 150 --seed 0
 python -m physical_actors.eval.handoff_actions --training --output build/amp-recovery-train.json
-python -m physical_actors.train.recovery --backend gpu --warm-start build/amp-standing/model_149.pt --development build/amp-recovery-train.json --wide-leg-targets --recovery-observations --limb-observations --output build/amp-recovery
+python -m physical_actors.train.recovery --backend gpu --warm-start build/amp-standing/model_100.pt --development build/amp-recovery-train.json --wide-leg-targets --recovery-observations --limb-observations --output build/amp-recovery
 ```
 
 After selecting checkpoints on validation, generate and replay the 24-start
@@ -47,16 +48,178 @@ panel. The evaluator checks the recorded takeover pose and velocity.
 
 ```powershell
 python -m physical_actors.eval.handoff_actions --backend cpu --output build/amp-recovery-test.json
-python -m physical_actors.eval.handoff --backend cpu --checkpoint build/amp-standing/model_149.pt --comparison build/amp-recovery/model_99.pt --action-panel build/amp-recovery-test.json --output build/amp-handoff-test-report.json
+python -m physical_actors.eval.handoff --backend cpu --checkpoint build/amp-standing/model_100.pt --comparison build/amp-recovery/model_99.pt --action-panel build/amp-recovery-test.json --output build/amp-handoff-test-report.json
 ```
 
-Select a standing checkpoint with a verified quiet hold before the recovery
+Select a standing checkpoint using the quiet-hold score before the recovery
 run. The first recovery milestone is a step that relocates the foot, accepts
-load, and ends in a quiet hold. Prioritize loaded ankle and sole checks and
-training on the transition from touchdown to stable support. The
+load, and ends in a quiet hold. The
 [curriculum](../../../active_ragdolls.md#2-learn-recovery-from-moderate-disturbances)
-defines the validation split and progression. The histories below cover
-the provisional rig.
+defines the validation split and progression.
+
+### AMP standing and step feasibility
+
+The seed-0 standing run used 4,096 GPU environments, 24 control steps per
+update, and 150 PPO updates (14,745,600 transitions). On 64 nominal CPU
+validation starts with distinct initial yaw, `model_50`, `model_100`, and
+`model_149` all survived 10 s. Their final one-second supported holds
+were 0, 49, and 0, respectively. Mean maximum pelvis drift was 0.18 m,
+0.66 m, and 3.64 m. Neutral PD survived 0 of 64. The selected
+`build/amp-quiet-ppo-8144/model_100.pt` survived all 1,000 separate
+nominal CPU test trials, with 790 final holds and 0.62 m mean maximum
+pelvis drift. Use it as the pilot baseline and keep the quiet-hold score
+as a regression metric.
+Two fine-tunes from that checkpoint used the existing horizontal-speed
+penalty (2.0) and settling reward (0.5). The 100-update fine-tune with
+0.25× exploration standard deviation achieved 0 of 64 holds at both evaluated
+checkpoints. The 51-update fine-tune with 0.08× exploration and sustained
+settling achieved 34 of 64. Both fine-tunes used 2,048 environments.
+
+On the training bank, paired CPU trials tested 24 forward and lateral
+kicks of 0.18–0.48 m/s with 2 or 8 passive physics ticks. The standing
+checkpoint recovered on 1 of 24. A GPU search with eight rounds and 24
+candidates per target setting found motor-target corrections that CPU
+replay verified on 19 additional starts. The corrections ran for 0.6 s
+before handing control back to the standing actor. Each save included a
+load-bearing step and ended with one second of quiet foot support in a
+four-second rollout. Paired takeover poses and velocities matched
+exactly. Clamping the same 19 corrections to the original bounds
+preserved six step-to-hold saves.
+
+Step relocation ranged from 0.12 to 0.43 m. All 19 corrections clipped
+at least one requested target, while the median fraction of saturated
+motor samples was 0.33%. Median integrated, contact-point slip was about
+0.04 m per foot over the active rollout. Median rear-half load share
+was 88% on the left sole and 54% on the right, with the half defined in
+each foot's local frame. Opposite-leg contact appeared on six saved
+trials and lasted at most 11 physics ticks. Keep the current colliders,
+motor gains, and friction for the next pilot. Use the existing wider leg
+targets and track slip and post-touchdown stabilization.
+
+Local run artifacts are under `build/amp-step-ppo-8144`. The report
+`step-report.json` contains the 19 pre-step training starts, their paired
+outcomes, and the per-joint target statistics. `contacts-2.npz` and
+`contacts-8.npz` contain the world-space loaded contact points, loads,
+and per-foot load centroids. The 24-start AMP action panel remains reserved
+for confirmation of an autonomous policy. A 64-environment GPU smoke run
+completed one PPO update with the step bank enabled and the 98-input
+standing policy expanded to the 144-input recovery observation.
+
+### AMP recovery step phase pilot
+
+The phase bank replays the 19 witnessed saves and snapshots the first
+scored step at control boundaries during swing, at the first touchdown,
+and partway through sustained loading. Each candidate is reset in a fresh
+replay with its saved pose, velocities, and upward foot loads and with
+zero previous action, as in PPO. The standing actor uses the remainder of
+the witness correction and then runs on its own. A reset is accepted if it
+finishes four seconds with a quiet foot-only hold and stays within the
+training failure limits. CPU replay accepted 26 of 57 candidates (8 swing,
+10 touchdown, and 8 load-transfer states). The corrections establish
+feasibility and are used only for bank construction.
+
+Both PPO runs use seed 43, 2,048 GPU environments, 24 control steps per
+update, and 100 updates (4,915,200 transitions each). They use the same
+standing warm start, 144-input actor, motor targets, and recovery reward.
+The full-start run draws 25% of resets from the verified pre-step starts.
+The phase run allocates 12.5% to those starts and splits another 12.5%
+evenly between the three phase pools. Quiet, kick, action-pose, and
+single-support reset shares are 25%, 20%, 20%, and 10% in both.
+
+The validation bank freezes 24 kicks at six headings and four speeds
+(0.23, 0.33, 0.43, and 0.53 m/s) with 16 passive physics ticks. Use it
+with the quiet-standing validation split to select checkpoints. The
+separate action panel is for confirmation.
+
+| Checkpoint | Kicks with a loaded step / 24 | Kick holds / 24 | Step then hold / 24 | Quiet holds / 64 |
+|---|---:|---:|---:|---:|
+| Standing `model_100` | 8 | 2 | 0 | 49 |
+| Expanded warm start | 8 | 2 | 0 | 51 |
+| Full-start update 0 | 9 | 3 | 1 | 48 |
+| Full-start update 50 | 9 | 2 | 0 | 0 |
+| Full-start update 99 | 12 | 0 | 0 | 0 |
+| Phase update 0 | 9 | 1 | 0 | 50 |
+| Phase update 50 | 12 | 0 | 0 | 0 |
+| Phase update 99 | 13 | 0 | 0 | 0 |
+
+All evaluated checkpoints survived all 64 nominal standing starts. The
+strongest later step counts came with loss of quiet holds on both
+validation sets. One early full-start checkpoint stepped and held on one
+kick, while its quiet-standing holds fell from 51 to 48 from the warm
+start. Keep the standing checkpoint. Prioritize post-touchdown
+stabilization before another full-curriculum PPO run. This was a
+single-seed pilot, with frozen and paired takeover errors within 1e-5.
+Reports and checkpoints are in `build/amp-phase-pilot`. The held-out
+action panel remains reserved.
+
+Direct CPU replay from the 26 training phase states starts after step
+initiation. The expanded warm start achieved nine quiet
+foot-only holds. Both final PPO checkpoints achieved zero. Median peak
+pelvis speed in the last second was 0.11 m/s for the warm start,
+0.92 m/s for full-start PPO, and 0.85 m/s for phase PPO.
+See `build/amp-phase-pilot/phase-diagnostic.json`.
+
+```powershell
+python -m physical_actors.eval.handoff_phases --step-bank build/amp-step-ppo-8144/step-report.json --checkpoint build/amp-quiet-ppo-8144/model_100.pt --output build/amp-phases.json
+python -m physical_actors.train.recovery --backend gpu --seed 43 --envs 2048 --iterations 100 --warm-start build/amp-quiet-ppo-8144/model_100.pt --development build/amp-recovery-bank-19976.json --step-bank build/amp-step-ppo-8144/step-report.json --phase-bank build/amp-phases.json --wide-leg-targets --recovery-observations --limb-observations --output build/amp-recovery-phases
+python -m physical_actors.eval.handoff_actions --validation --output build/amp-validation.json
+python -m physical_actors.eval.handoff --backend cpu --checkpoint build/amp-quiet-ppo-8144/model_100.pt --comparison build/amp-recovery-phases/model_99.pt --validation-panel build/amp-validation.json --output build/amp-phase-validation-report.json
+```
+
+### AMP touchdown settling pilot
+
+The expanded warm start imitated motor targets from 10 verified
+touchdown states and 8 load-transfer states. CPU replay reproduced a
+quiet foot-only hold in all 18 demonstrations. The fit kept the warm
+start's observation normalization and used seed 43, Adam at 3e-5,
+32 batches of 256 per epoch, and a 25/25/50 sampling mix of corrected,
+settling, and quiet-standing actions. The correction was still active
+on 11 of the 18 starts, yielding 124 corrected actions. The collection
+also yielded 4,196 settling actions and 3,840 quiet actions from 16
+training-only nominal starts. Each budget began from the same expanded
+standing weights.
+
+| Checkpoint | Training phase holds / 18 | Kicks with a loaded step / 24 | Kick holds / 24 | Step then hold / 24 | Quiet holds / 64 |
+|---|---:|---:|---:|---:|---:|
+| Expanded warm start | 8 | 8 | 2 | 0 | 51 |
+| Fit, 5 epochs | 2 | 11 | 2 | 1 | 8 |
+| Fit, 20 epochs | 1 | 10 | 0 | 0 | 0 |
+| Fit, 40 epochs | 1 | 10 | 0 | 0 | 0 |
+
+The gate required a step and hold on two distinct validation headings
+and at least 48 full quiet holds. No fit passed. The sole step and hold
+was on the +15° kick at 0.53 m/s. The action panel remains reserved.
+On the 18 phase resets, median peak pelvis speed in the last second
+was 0.013 m/s for the corrected replay, 0.062 m/s for the warm start,
+and 0.50–0.52 m/s for the fits. Training action error fell at every
+budget. The autonomous replays show that matching those actions was
+insufficient to finish the hold.
+
+With `--balance-diagnostics`, the scorer measures horizontal
+center-of-mass velocity relative to the upward-load-weighted velocity
+of material points in contact with the floor. It also integrates each
+loaded sole's tangential contact-point speed over the 0.10 s step load
+window. On the five validation kicks where both the standing policy and
+the five-epoch fit stepped, median mean relative speed at the first
+scored load window was 0.84 and 0.45 m/s respectively. Across all scored
+load windows in those two rollouts, median total slip across the soles
+was 6.6 and 6.4 mm respectively. The slip summaries include different
+sets of steps. On the phase resets themselves, the corrected replay
+still had appreciable motion in the first 0.10 s (median 0.28 m/s
+relative to the loaded feet) before settling. The next experiment
+should verify corrections from learner-visited loading states and fit
+a bounded residual while keeping the standing actor frozen.
+
+Reports are in `build/amp-settling-pilot`. The repeat of the training
+replay with phase contact diagnostics is in `build/amp-settling-replay`.
+
+```powershell
+python -m physical_actors.train.recovery_settling --teacher build/amp-quiet-ppo-8144/model_100.pt --warm-start build/amp-phase-pilot/full-starts/warm_start.pt --phase-bank build/amp-phase-pilot/phases.json --step-bank build/amp-step-ppo-8144/step-report.json --output build/amp-settling-new
+python -m physical_actors.eval.handoff --backend cpu --checkpoint build/amp-quiet-ppo-8144/model_100.pt --comparison build/amp-settling-new/model_5.pt --validation-panel build/amp-phase-pilot/validation.json --balance-diagnostics --output build/amp-settling-new/kick-5.json
+python -m physical_actors.eval.standing --backend cpu --checkpoint build/amp-settling-new/model_5.pt --scenario nominal --split val --episodes 64 --output build/amp-settling-new/quiet-5.json
+```
+
+The histories below cover the provisional rig.
 
 ## Dummy asset inspection
 

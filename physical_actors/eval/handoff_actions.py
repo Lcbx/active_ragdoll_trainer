@@ -3,17 +3,22 @@
 import argparse
 from itertools import groupby, product
 import json
+from math import cos, radians, sin
 from pathlib import Path
 
 from physical_actors.actors.humanoid.amp import AMP_RIG
 from physical_actors.eval.fall import reset_fall
 from physical_actors.eval.standing import standing_session
-from physical_actors.tasks.recovery import MOTOR_DEVELOPMENT_PANEL, SUPPORT_BW, TRAIN_TICKS, training_pools
+from physical_actors.tasks.recovery import (
+    MOTOR_DEVELOPMENT_PANEL, SUPPORT_BW, TRAIN_TICKS, VALIDATION_TICKS, training_pools,
+)
 
 
 PANEL = "held_out_motor_actions_v1"
+VALIDATION_PANEL = "amp_recovery_validation_kicks_v1"
 SEED = 4_520_000
 AMP_TEST_SEED = 4_521_000
+AMP_VALIDATION_SEED = 4_522_000
 SETTLE_STEPS = 12
 RAMP_STEPS = 40
 # Right-side prototypes. Mirroring negates rotations around Y and Z.
@@ -184,18 +189,45 @@ def freeze_training(backend):
                     **panel_identity(env, versions, backend))
 
 
+def validation_cases():
+    return [dict(family="off_balance", passive_steps=VALIDATION_TICKS, kick_heading_deg=heading,
+                 kick_speed_mps=speed,
+                 kick_world_delta_v_mps=[sin(radians(heading)) * speed, cos(radians(heading)) * speed, 0.])
+            for heading, speed in product((-105, -75, -15, 15, 75, 105), (0.23, 0.33, 0.43, 0.53))]
+
+
+def freeze_validation(backend):
+    import torch
+
+    cases = validation_cases()
+    trials = [(AMP_VALIDATION_SEED + i, 0.) for i in range(len(cases))]
+    with standing_session(trials, checkpoint=None, ankle_feedback=False, episode_seconds=4.0, backend=backend,
+                          scenario="nominal", batch_dofs_info=True, rig=AMP_RIG) as (env, _, _, versions, _):
+        with torch.inference_mode():
+            _record_handoffs(env, cases)
+        return dict(panel=VALIDATION_PANEL, split="val", seed=AMP_VALIDATION_SEED, cases=cases,
+                    **panel_identity(env, versions, backend))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--rig", choices=(AMP_RIG, "humanoid_v0"), default=AMP_RIG)
-    parser.add_argument("--training", action="store_true", help="Generate the MimicKit AMP recovery training starts")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--training", action="store_true", help="Generate the MimicKit AMP recovery training starts")
+    split.add_argument("--validation", action="store_true", help="Generate separate MimicKit AMP validation kicks")
     args = parser.parse_args()
-    if args.training and args.rig != AMP_RIG:
-        parser.error("--training requires the MimicKit AMP rig")
+    if (args.training or args.validation) and args.rig != AMP_RIG:
+        parser.error("--training and --validation require the MimicKit AMP rig")
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
-    panel = freeze_training(args.backend) if args.training else freeze(args.backend, rig=args.rig)
+    if args.training:
+        panel = freeze_training(args.backend)
+    elif args.validation:
+        panel = freeze_validation(args.backend)
+    else:
+        panel = freeze(args.backend, rig=args.rig)
     encoded = json.dumps(panel, indent=2, allow_nan=False)
     with args.output.open("x", encoding="utf-8") as stream:
         stream.write(encoded + "\n")

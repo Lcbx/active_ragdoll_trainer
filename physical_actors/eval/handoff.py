@@ -112,9 +112,12 @@ def score_motion(samples, loads, root_speed, passive_steps, dt, feet, nonfeet):
                 final_window_peak_root_speed_mps=float(root_speed[-tail:].max()))
 
 
-def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_panel=None, passive_steps=None):
-    if (reference is None) == (action_panel is None):
-        raise ValueError("select either a Walking reference or a frozen action panel")
+def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_panel=None, validation_panel=None,
+             passive_steps=None, balance_diagnostics=False):
+    if sum(value is not None for value in (reference, action_panel, validation_panel)) != 1:
+        raise ValueError("select a Walking reference, frozen action panel, or frozen validation kicks")
+    if passive_steps is not None and reference is None:
+        raise ValueError("select passive timing only with a Walking reference")
     if not isfinite(seconds) or seconds < RECOVERY_WINDOW_S:
         raise ValueError("the active horizon must contain the full recovery window")
     import genesis as gs
@@ -123,7 +126,7 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
     from physical_actors.envs.fall import screened_poses
 
     checkpoint, comparison = load_checkpoint(checkpoint), load_checkpoint(comparison)
-    if action_panel is None:
+    if reference is not None:
         bank = load_walking_reset_bank(reference)
         batches, seed = development_cases(), SEED
         source = dict(panel="moving_handoff_development_v2", reference=str(reference))
@@ -132,14 +135,26 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
             if not batches:
                 raise ValueError("the development panel lacks the requested passive duration")
     else:
-        from physical_actors.eval.handoff_actions import PANEL, action_batches, panel_identity, prefix
+        from physical_actors.eval.handoff_actions import PANEL, VALIDATION_PANEL, action_batches, panel_identity, prefix
+        from physical_actors.tasks.recovery import VALIDATION_TICKS
 
-        panel = json.loads(action_panel.read_text(encoding="utf-8"))
-        if panel["panel"] != PANEL or panel["split"] != "test" or not panel["cases"]:
-            raise ValueError("expected a frozen held-out action panel")
-        batches, seed = action_batches(panel["cases"]), panel["seed"]
-        source = dict(panel=PANEL, split=panel["split"], action_panel=str(action_panel),
-                      settle_steps=panel["settle_steps"], ramp_steps=panel["ramp_steps"])
+        panel_path = action_panel if action_panel is not None else validation_panel
+        panel = json.loads(panel_path.read_text(encoding="utf-8"))
+        expected = (PANEL, "test") if action_panel is not None else (VALIDATION_PANEL, "val")
+        if (panel.get("panel"), panel.get("split")) != expected or not panel.get("cases"):
+            message = "held-out action panel" if action_panel is not None else "validation kick panel"
+            raise ValueError(f"expected a frozen {message}")
+        seed = panel["seed"]
+        source = dict(panel=panel["panel"], split=panel["split"])
+        if action_panel is not None:
+            batches = action_batches(panel["cases"])
+            source.update(action_panel=str(action_panel), settle_steps=panel["settle_steps"],
+                          ramp_steps=panel["ramp_steps"])
+        else:
+            if any(row["passive_steps"] != VALIDATION_TICKS or row["family"] != "off_balance" for row in panel["cases"]):
+                raise ValueError("validation requires off-balance kicks at the reserved passive timing")
+            batches = [panel["cases"]]
+            source.update(validation_panel=str(validation_panel))
     cases = []
     for batch in batches:
         count = len(batch)
@@ -161,7 +176,7 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
             dt = env.cfg.physics_dt
             steps = ceil(seconds / dt)
             prepare_passive = None
-            if action_panel is None:
+            if reference is not None:
                 frames, available = screened_poses(bank, env)
                 by_frame = dict(zip(frames, available, strict=True))
                 by_frame[None] = env.reset_qpos
@@ -172,12 +187,13 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
                 poses[:, 2] += poses.new_tensor([c["lift_m"] for c in batch])
             else:
                 if any(panel[key] != value for key, value in panel_identity(env, versions, backend).items()):
-                    raise ValueError("action panel does not match the replay rig, backend or simulator settings")
+                    raise ValueError("frozen panel does not match the replay rig, backend or simulator settings")
                 poses = env.neutral.new_tensor([c["reset_qpos"] for c in batch])
                 if not torch.equal(poses, env.reset_qpos.expand(count, -1)):
-                    raise ValueError("action panel must begin at the nominal reset pose")
-                prepare_passive = partial(prefix, cases=batch, modes=len(MODES),
-                                          settle_steps=panel["settle_steps"], ramp_steps=panel["ramp_steps"])
+                    raise ValueError("frozen panel must begin at the nominal reset pose")
+                if action_panel is not None:
+                    prepare_passive = partial(prefix, cases=batch, modes=len(MODES),
+                                              settle_steps=panel["settle_steps"], ramp_steps=panel["ramp_steps"])
             kicks = poses.new_tensor([c["kick_world_delta_v_mps"] for c in batch])
             shape = (passive_steps + steps, env.num_envs)
             positions = poses.new_empty((*shape, 2, 2))
@@ -195,6 +211,11 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
                 (5, env.num_envs), dtype=torch.long, device=env.device)
             original_lower = env._position_targets(-unit, wide_leg_targets=False)
             original_upper = env._position_targets(unit, wide_leg_targets=False)
+            balance = None
+            if balance_diagnostics:
+                from physical_actors.eval.foot_contacts import BalanceTrace
+
+                balance = BalanceTrace(env)
 
             def observe(tick, sample, torso, motor_force):
                 centers, lowest = env.foot_geometry()
@@ -202,6 +223,8 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
                 loads_bw[tick] = sample[:, env.feet, 2].clamp_min(0) / env.weight_n
                 tilt_up[tick] = 1 - 2 * torso[:, 1:3].square().sum(dim=1)
                 saturation[tick] = (motor_force.abs() >= 0.95 * env.realized_caps).float().mean(dim=1)
+                if balance is not None:
+                    balance.sample(sample)
 
             def observe_targets(group, targets, raw_actions):
                 at_bound = ((targets - lower[group]).abs() <= 1e-6) | ((targets - upper[group]).abs() <= 1e-6)
@@ -227,7 +250,7 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
             root_speed = np.linalg.norm(velocities[1:, :, 0], axis=2)
             for i, case in enumerate(batch):
                 handoff_load = motion[2][passive_steps - 1, i]
-                if action_panel is not None:
+                if reference is None:
                     case["max_frozen_qpos_error"] = frozen_state_error(case["handoff_qpos"], qpos[i], 1e-5)
                     case["max_frozen_dof_velocity_error"] = frozen_state_error(
                         case["handoff_dof_velocity"], qvel[i], 1e-5)
@@ -257,6 +280,9 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
                             result["outside_original_leg_target_fraction"] = (
                                 widened_targets[col] / leg_target_count if leg_target_count else None)
                         for step in result["load_bearing_steps"]:
+                            if balance is not None:
+                                start = passive_steps + round(step["load_start_s"] / dt) - 1
+                                step["load_window_balance"] = balance.summary(col, start, ceil(LOAD_S / dt))
                             step["foot"] = names[env.feet[step["foot"]]]
                         result["post_handoff_loads"] = _phase(
                             loads[passive_steps:, col], velocities[passive_steps:-1, col, 0], names, env.nonfeet, dt,
@@ -300,17 +326,21 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--reference", type=Path)
     source.add_argument("--action-panel", type=Path)
+    source.add_argument("--validation-panel", type=Path)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--seconds", type=float, default=4.0)
+    parser.add_argument("--balance-diagnostics", action="store_true",
+                        help="measure center-of-mass motion and sole slip during scored step load windows")
     parser.add_argument("--passive-steps", type=int, choices=(2, 8, 16),
                         help="select one takeover timing from the Walking development panel")
     args = parser.parse_args()
-    if args.passive_steps is not None and args.action_panel is not None:
+    if args.passive_steps is not None and args.reference is None:
         parser.error("--passive-steps requires --reference")
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
     report = evaluate(args.checkpoint, args.comparison, args.reference, backend=args.backend, seconds=args.seconds,
-                      action_panel=args.action_panel, passive_steps=args.passive_steps)
+                      action_panel=args.action_panel, validation_panel=args.validation_panel,
+                      passive_steps=args.passive_steps, balance_diagnostics=args.balance_diagnostics)
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")

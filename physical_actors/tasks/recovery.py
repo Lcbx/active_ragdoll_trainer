@@ -10,6 +10,8 @@ VALIDATION_TICKS = 16
 EPISODE_SECONDS = 4.0
 SUPPORT_BW = 0.1
 STEP_TRAINING_PANEL = "motor_verified_step_training_v1"
+PHASE_TRAINING_PANEL = "motor_verified_step_phases_v1"
+STEP_PHASES = ("swing", "touchdown", "load_transfer")
 MOTOR_DEVELOPMENT_PANEL = "motor_action_recovery_train_v1"
 RESET_WEIGHTS = {"quiet": 0.25, "kick": 0.30, "action_pose": 0.30, "single_support": 0.15}
 STEP_RESET_WEIGHTS = {"quiet": 0.25, "kick": 0.20, "action_pose": 0.20, "single_support": 0.10, "step": 0.25}
@@ -50,6 +52,20 @@ def step_training_cases(report):
                    or not row["correction"]["load_bearing_steps"] for row in rows)):
         raise ValueError("step bank must contain distinct verified saves at training timings")
     return rows
+
+
+def phase_training_cases(report, step_rows):
+    if report.get("panel") != PHASE_TRAINING_PANEL or report.get("split") != "train":
+        raise ValueError("a training-only motor-verified step phase bank is required")
+    rows = report["cases"]
+    keys = {(row["source_id"], row["phase"]) for row in rows}
+    sources = {row["id"] for row in step_rows}
+    if (len(keys) != len(rows) or {phase for _, phase in keys} != set(STEP_PHASES)
+            or any(source not in sources for source, _ in keys)
+            or any(row["verification"]["outcome"] != "foot_only_recovery"
+                   or row["verification"]["crossed_training_failure_limit"] is not False for row in rows)):
+        raise ValueError("phase bank must supply distinct, verified resets for each step phase")
+    return {phase: [row for row in rows if row["phase"] == phase] for phase in STEP_PHASES}
 
 
 def recovery_terms(*, up, speed, support, nonfoot, streak, pose_error, slip, action_change, body_load, failed):

@@ -34,7 +34,8 @@ def _extend_actor_state(actor, source):
 
 
 def train(output, *, source, development, backend, seed, num_envs, iterations, steps, learning_rate, std_scale,
-          recovery_observations=False, limb_observations=False, wide_leg_targets=False, step_bank=None):
+          recovery_observations=False, limb_observations=False, wide_leg_targets=False, step_bank=None,
+          phase_bank=None):
     import torch
     from rsl_rl.runners import OnPolicyRunner
 
@@ -61,12 +62,18 @@ def train(output, *, source, development, backend, seed, num_envs, iterations, s
     report = json.loads(raw_report)
     raw_step_bank = step_bank.read_bytes() if step_bank is not None else None
     step_report = json.loads(raw_step_bank) if raw_step_bank is not None else None
+    raw_phase_bank = phase_bank.read_bytes() if phase_bank is not None else None
+    phase_report = json.loads(raw_phase_bank) if raw_phase_bank is not None else None
+    if phase_report is not None and (raw_step_bank is None
+                                    or phase_report["step_bank"]["sha256"] != sha256(raw_step_bank).hexdigest()):
+        raise ValueError("phase bank requires the original verified step bank")
     torch.manual_seed(seed)
     with genesis_session(backend, seed=seed) as gs:
         if backend == "gpu" and gs.backend == gs.cpu:
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
         env = RecoveryEnv(cfg, report, seed, recovery_observations=recovery_observations,
-                          limb_observations=limb_observations, wide_leg_targets=wide_leg_targets, step_bank=step_report)
+                          limb_observations=limb_observations, wide_leg_targets=wide_leg_targets, step_bank=step_report,
+                          phase_bank=phase_report)
         base_contract = env.contract.copy()
         base_contract.pop("wide_leg_targets", None)
         for group, key in ACTOR_OBSERVATION_GROUPS.items():
@@ -81,6 +88,8 @@ def train(output, *, source, development, backend, seed, num_envs, iterations, s
                         reset_contact="last stored upward foot loads", floor_friction=1.0)
         if step_report is not None:
             recovery["step_bank"] = dict(path=str(step_bank.resolve()), sha256=sha256(raw_step_bank).hexdigest())
+        if phase_report is not None:
+            recovery["phase_bank"] = dict(path=str(phase_bank.resolve()), sha256=sha256(raw_phase_bank).hexdigest())
         identity = dict(contract_sha256=sha256(encoded).hexdigest(), ppo=ppo, recovery=recovery,
                         backend=gs.backend.name, torch_device_type=torch.device(env.device).type, versions=versions)
 
@@ -127,11 +136,13 @@ def main():
     parser.add_argument("--wide-leg-targets", action="store_true",
                         help="open the motor witness leg target bounds while preserving central actions")
     parser.add_argument("--step-bank", type=Path, help="sample motor-verified step starts for 25%% of resets")
+    parser.add_argument("--phase-bank", type=Path, help="use verified step phases for half of the step resets")
     args = parser.parse_args()
     train(args.output, source=args.warm_start, development=args.development, backend=args.backend, seed=args.seed,
           num_envs=args.envs, iterations=args.iterations, steps=args.steps,
           learning_rate=args.learning_rate, std_scale=args.std_scale, recovery_observations=args.recovery_observations,
-          limb_observations=args.limb_observations, wide_leg_targets=args.wide_leg_targets, step_bank=args.step_bank)
+          limb_observations=args.limb_observations, wide_leg_targets=args.wide_leg_targets, step_bank=args.step_bank,
+          phase_bank=args.phase_bank)
 
 
 if __name__ == "__main__":

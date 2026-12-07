@@ -11,6 +11,7 @@ import torch
 from physical_actors.actors.humanoid.genesis import genesis_session
 from physical_actors.actors.humanoid.rig import humanoid_v0
 from physical_actors.checkpoints import file_sha256
+from physical_actors.eval.foot_contacts import loaded_foot_motion
 from physical_actors.eval.handoff import LOAD_BW, SOFT_LEG_GAIN
 from physical_actors.eval.handoff_witness import (
     CASES, CHECKPOINT, KNOTS, ROOT, SOURCE, recovered, roll, session, target_limits, witness,
@@ -96,22 +97,8 @@ def calibrate(backend, dt):
 
 def loaded_sole_speed(env, floor_force):
     """Estimate tangential material-point speed at actual floor contact points, weighted by load."""
-    robot = env.robot
-    contacts = robot.get_contacts(with_entity=env.ground, is_padded=True)
-    feet = torch.as_tensor(env.feet, device=env.device) + robot.link_start
-    at_a = contacts["link_a"][..., None] == feet
-    at_b = contacts["link_b"][..., None] == feet
-    valid = contacts["valid_mask"][..., None]
-    weights = (torch.where(valid & at_a, contacts["force_a"][..., 2, None], 0)
-               + torch.where(valid & at_b, contacts["force_b"][..., 2, None], 0)).clamp_min(0)
-    origin = robot.get_links_pos(env.feet)
-    radius = torch.where(weights[..., None] > 0, contacts["position"][:, :, None] - origin[:, None], 0)
-    angular = robot.get_links_ang(env.feet)
-    velocity = robot.get_links_vel(env.feet)[:, None] + torch.linalg.cross(angular[:, None], radius)
-    weighted = (velocity[..., :2].norm(dim=-1) * weights).sum(dim=1)
-    speed = weighted / weights.sum(dim=1).clamp_min(1e-6)
-    loaded = floor_force[:, env.feet, 2] >= LOAD_BW * env.weight_n
-    return torch.where(loaded, speed, 0), loaded
+    speed, loaded, _ = loaded_foot_motion(env, floor_force)
+    return speed, loaded
 
 
 def floor_setup(env, count):

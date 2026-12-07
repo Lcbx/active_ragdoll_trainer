@@ -163,26 +163,36 @@ three states had no strict save in the paired trials or the bounded
 motor search.
 [Post-step stabilization](physical_actors/actors/humanoid/README.md#post-step-stabilization-on-learner-states)
 
-On the MimicKit rig, establish quiet standing and verify a motor-driven
-step-to-hold from fresh training starts. Record actual loaded contact
-points, target bounds, torque saturation, and swing clearance. Check
-heel and toe loading and crossing-step self-contact before changing
-the colliders or gains. Keep the floor at effective friction 1.0.
+On the MimicKit rig, the selected standing checkpoint survived all 1,000
+nominal test trials and held quiet foot support through the last second
+on 790. The motor search verified 19 step-to-hold saves on 24
+forward and lateral training kicks where the standing checkpoint alone
+recorded one recovery. Replaying the same corrections with the original
+target bounds preserved six stepping saves. Contact measurements support
+keeping the existing colliders, gains, and effective floor friction of 1.0
+for the next pilot.
+[AMP standing and step feasibility](physical_actors/actors/humanoid/README.md#amp-standing-and-step-feasibility)
 
-Train from verified swing, touchdown, and early load-transfer states
-alongside full kick episodes and quiet controls. Begin with forward
-and lateral kicks, then add backward and diagonal kicks and moving
-action poses. Measure center-of-mass velocity relative to the loaded
-feet and test progress toward stable support after touchdown. Use
-contact-point slip so a foot rolling around a planted heel can still
-earn a successful recovery. Keep the same network widths for the
-first pilot. Use longer passive handoffs for validation. Reserve the
-24-start AMP action panel for confirmation after checkpoint selection.
-Its action targets, motor-drive durations, and takeover times are distinct
-from the training bank.
-[AMP confirmation commands](physical_actors/actors/humanoid/README.md#mimickit-amp-humanoid)
+The AMP phase pilot verified 26 reset states during swing, touchdown,
+and early load transfer. In matched PPO runs, the phase curriculum
+produced a load-bearing step on 13 of 24 validation kicks at the final
+checkpoint, compared with 12 for full starts and 8 for the standing
+baseline. Neither final checkpoint held quietly after a kick or on any
+of 64 quiet-standing starts. Keep the standing checkpoint and reserve
+the 24-start action panel for a candidate that passes validation.
+[AMP phase pilot](physical_actors/actors/humanoid/README.md#amp-recovery-step-phase-pilot)
 
-Warm-start PPO from P1a with the current network. Mix quiet starts with
+The touchdown imitation pilot replayed all 18 motor demonstrations.
+Its best fit stepped and held on one of 24 validation kicks and kept
+8 of 64 quiet holds, down from 51 for the expanded warm start. Keep the
+standing checkpoint. The next pilot should collect live post-touchdown
+states from learner rollouts on training kicks, verify motor corrections
+from those states, and fit a bounded residual with the standing
+controller frozen. Keep the 16-tick kick validation and quiet-standing
+checks before opening the reserved action panel.
+[AMP settling pilot](physical_actors/actors/humanoid/README.md#amp-touchdown-settling-pilot)
+
+Warm-start PPO from the selected standing checkpoint with the current network. Mix quiet starts with
 recoverable kicks and moving handoffs near the measured boundary.
 Reward progress toward a sustained upright, low-speed, foot-supported hold.
 Allow temporary crouch, arm swing, and support changes. Apply pose and

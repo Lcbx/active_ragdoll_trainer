@@ -47,6 +47,15 @@ def interpolated_corrections(knots, control_dt):
     ).permute(2, 0, 1)
 
 
+def phase_targets(base, corrections, steps, bounds, motors):
+    """Apply each row's remaining correction at its source control tick."""
+    active = steps < len(corrections)
+    rows = torch.arange(len(base), device=base.device)
+    requested = base.clone()
+    requested[:, motors] += corrections[steps.clamp_max(len(corrections) - 1), rows]
+    return torch.where(active[:, None], requested.clamp(bounds[0], bounds[1]), base), active
+
+
 def roll(env, parent, cases, knots, bounds, motors, seconds, *, observe_sample=None, leg_gain=None,
          source_tolerance=5e-5):
     width = knots.shape[1]

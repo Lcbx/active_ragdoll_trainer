@@ -8,14 +8,14 @@ from physical_actors.envs.fall import enable_motors
 from physical_actors.envs.standing import StandingEnv
 from physical_actors.tasks.recovery import (
     FAILURE_LIMITS, MOTOR_DEVELOPMENT_PANEL, QUIET_UP, RESET_WEIGHTS, REWARD_WEIGHTS, STEP_RESET_WEIGHTS, SUPPORT_BW,
-    recovery_terms, step_training_cases, training_pools,
+    phase_training_cases, recovery_terms, step_training_cases, training_pools,
 )
 from physical_actors.tasks.standing import RECOVERY_SPEED_MPS, RECOVERY_WINDOW_S
 
 
 class RecoveryEnv(StandingEnv):
     def __init__(self, cfg, report, seed, *, recovery_observations=False, limb_observations=False,
-                 wide_leg_targets=False, step_bank=None):
+                 wide_leg_targets=False, step_bank=None, phase_bank=None):
         if any((cfg.perturbed_starts, cfg.domain_randomization, cfg.observation_noise, cfg.forward_commands,
                 cfg.push_schedule, cfg.sustained_settling)):
             raise ValueError("recovery requires the nominal standing policy contract")
@@ -41,6 +41,16 @@ class RecoveryEnv(StandingEnv):
                 raise ValueError("step bank does not match the recovery rig, physics, or wider leg targets")
             pools["step"] = step_training_cases(step_bank)
             self.reset_mix = STEP_RESET_WEIGHTS
+        if phase_bank is not None:
+            identity = ("rig_sha256", "joints", "feet", "physics_dt_s", "control_dt_s", "solver_substeps",
+                        "floor_friction", "episode_seconds", "failure_limits", "wide_bounds_rad")
+            if step_bank is None or any(phase_bank.get(key) != step_bank[key] for key in identity):
+                raise ValueError("phase bank does not match the step bank rig, physics, or wider leg targets")
+            phases = phase_training_cases(phase_bank, pools["step"])
+            pools.update(phases)
+            share = STEP_RESET_WEIGHTS["step"] / 2
+            self.reset_mix = STEP_RESET_WEIGHTS | {"step": share}
+            self.reset_mix.update({phase: share / len(phases) for phase in phases})
         self.reset_counts = {name: len(rows) for name, rows in pools.items()}
         rows = [row for group in pools.values() for row in group]
         self.reset_weights = self.neutral.new_tensor([self.reset_mix[name] / len(group)

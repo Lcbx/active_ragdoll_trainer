@@ -8,11 +8,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from tensordict import TensorDict
 
 from physical_actors.checkpoints import encode_contract, file_sha256, load_checkpoint, save_state
 from physical_actors.eval.handoff import score_motion
-from physical_actors.eval.handoff_witness import interpolated_corrections, target_limits, witness
+from physical_actors.eval.handoff_witness import interpolated_corrections, phase_targets, target_limits, witness
 from physical_actors.eval.standing import standing_actor, standing_session, standing_trial
 from physical_actors.tasks.recovery import EPISODE_SECONDS, FAILURE_LIMITS, step_training_cases
 from physical_actors.train.standing import _git_state
@@ -66,7 +65,7 @@ def score_replay(env, motion, loads, speeds):
 @torch.no_grad()
 def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learner_labels=False,
             initialize=restore, observe_control=None, observe_trace=None, decode=None, adjust_targets=None,
-            seconds=EPISODE_SECONDS):
+            seconds=EPISODE_SECONDS, phase_offsets=None, balance=None):
     count = len(rows)
     forces, contact = initialize(env, rows, trials)
     if decode is None:
@@ -79,6 +78,9 @@ def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learn
         _, wide, motors = target_limits(env)
         knots = env.neutral.new_tensor([row["correction"]["knots"] for row in rows])
         corrections = interpolated_corrections(knots, env.dt)
+        offsets = torch.as_tensor([0] * count if phase_offsets is None else phase_offsets, device=env.device)
+        if offsets.shape != (count,) or offsets.is_floating_point() or (offsets < 0).any():
+            raise ValueError("invalid correction offsets for the replay starts")
 
     def measure(sample):
         centers, clearance = env.foot_geometry()
@@ -99,20 +101,23 @@ def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learn
         if observe_control is not None:
             observe_control(step, frames, forces / (env.cfg.decimation if step else 1), contact, failed)
         if teacher is not None:
-            student_obs = obs["actor"].clone()
+            student_obs = obs.exclude("critic_extra")
             quiet_actions = quiet_teacher(obs[count:])
             env.previous_action[:count] = parent_previous
             parent_obs = env._observations(forces / (env.cfg.decimation if step else 1), contact)
             parent_previous = teacher(parent_obs[:count]).clamp(-1, 1)
             targets = env._position_targets(parent_previous, wide_leg_targets=False)
-            if step < len(corrections):
-                targets[:, motors] += corrections[step]
-                targets = targets.clamp(wide[0], wide[1])
+            targets, active = phase_targets(targets, corrections, offsets + step, wide, motors)
             labels = target_actions(env._position_targets, targets)
+            # Keep the original action when both decoders command the same target.
+            if phase_offsets is not None:
+                matches = (env._position_targets(parent_previous) - targets).abs() <= 2e-6
+                labels = torch.where(matches, parent_previous, labels)
             # Keep the physical actor's previous executed action in the learner's input.
-            if not learner_labels or step < len(corrections):
-                keep = ~failed[:count]
-                examples[int(step >= len(corrections))].append((student_obs[:count][keep], labels[keep]))
+            keep = ~failed[:count]
+            for pool, mask in enumerate((keep & active, keep & ~active)):
+                if (not learner_labels or pool == 0) and mask.any():
+                    examples[pool].append((student_obs[:count][mask], labels[mask]))
             if not learner_labels:
                 examples[2].append((student_obs[count:], quiet_actions))
             actions = actor(obs) if learner_labels else torch.cat((labels, quiet_actions))
@@ -133,6 +138,8 @@ def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learn
         for _ in range(env.cfg.decimation):
             env.scene.step(update_visualizer=False)
             sample = env._ground_forces()
+            if balance is not None:
+                balance.sample(sample)
             forces += sample
             contact |= sample[..., 2] > env.cfg.contact_threshold_n
             up = measure(sample)
@@ -151,7 +158,7 @@ def rollout(env, actor, rows, trials, *, teacher=None, quiet_teacher=None, learn
     return scores, pools
 
 
-def fit(actor, pools, *, seed, epochs, device, learning_rate):
+def fit(actor, pools, *, seed, epochs, device, learning_rate, sample_mix=SAMPLE_MIX):
     rng = torch.Generator(device=device).manual_seed(seed)
     actor.to(device).train()
     pools = [(obs.to(device), action.to(device)) for obs, action in pools]
@@ -159,20 +166,19 @@ def fit(actor, pools, *, seed, epochs, device, learning_rate):
     for _ in range(epochs):
         for _ in range(32):
             batches = []
-            for pool, fraction in zip(pools, SAMPLE_MIX, strict=True):
+            for pool, fraction in zip(pools, sample_mix, strict=True):
                 obs, actions = pool
                 indices = torch.randint(len(obs), (round(256 * fraction),), generator=rng, device=device)
                 batches.append((obs[indices], actions[indices]))
             obs, actions = (torch.cat(parts) for parts in zip(*batches, strict=True))
-            prediction = actor(TensorDict({"actor": obs}, batch_size=[len(obs)], device=device))
+            prediction = actor(obs)
             loss = (prediction - actions).square().mean()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
     actor.eval()
     with torch.no_grad():
-        return [float((actor(TensorDict({"actor": obs}, batch_size=[len(obs)], device=device))
-                       - actions).square().mean().sqrt()) for obs, actions in pools]
+        return [float((actor(obs) - actions).square().mean().sqrt()) for obs, actions in pools]
 
 
 def train(args):
