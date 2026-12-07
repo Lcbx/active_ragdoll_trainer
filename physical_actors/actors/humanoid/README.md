@@ -219,6 +219,63 @@ python -m physical_actors.eval.handoff --backend cpu --checkpoint build/amp-quie
 python -m physical_actors.eval.standing --backend cpu --checkpoint build/amp-settling-new/model_5.pt --scenario nominal --split val --episodes 64 --output build/amp-settling-new/quiet-5.json
 ```
 
+### AMP residual from live touchdowns
+
+The frozen narrow-target AMP standing actor took a scored load-bearing
+step without prior non-foot contact on 12 of 48 training kicks. Save
+the first control boundary at or after touchdown for each kick,
+including pose, joint and root velocity, contact flags, mean ground
+forces and the previous clipped action. The scorer uses the subsequent
+load window to qualify the step offline. The deployed actor sees only
+its regular observations.
+
+The search restores each snapshot and tests 24 candidates in each of
+eight GPU rounds, with five finalists replayed on CPU. Each candidate
+adds six interpolated knots to the standing policy's normalized leg
+and chest pitch and roll actions over 0.6 s. The existing motor gains,
+joint target range and floor friction of 1.0 remain in use. The
+correction is capped at 0.45 per action. It requires foot contact and
+ramps from zero at 0.12 m/s pelvis speed to full strength at 0.35 m/s.
+Both policies receive the action actually applied on the preceding
+control step.
+
+The learned residual uses a 64-unit ELU layer on the frozen policy's
+98 normalized observations. Targets after the 0.6 s correction
+prefix have zero correction wherever the gate is still active.
+During evaluation the residual uses the contact and speed gate at
+every control step.
+
+None of the 12 restored starts held under the frozen standing actor.
+The motor search recovered five starts on CPU, four from backward kicks
+and one from a rightward kick. The fit used 233 gated samples from those
+five demonstrations, seed 43 and 40 epochs of Adam at 3e-4. It
+reproduced zero of the five training holds.
+
+| Policy | Validation kicks with a step / 24 | Kick holds / 24 | Step then hold / 24 | Nominal quiet holds / 64 |
+|---|---:|---:|---:|---:|
+| Frozen AMP standing | 8 | 2 | 0 | 49 |
+| Touchdown residual | 9 | 4 | 0 | 4 |
+
+Both survived all 64 nominal starts. The residual fell short of two
+validation headings with step and hold and 48 nominal holds. Keep the
+standing checkpoint and leave the 24-start action panel reserved.
+Evaluated on the frozen actor's trajectories, the gate enabled on all
+64 nominal starts in the first second and on 15 in the last second.
+With the residual driving the actor it enabled on 60 in the last
+second. Foot contact and pelvis speed alone admit normal standing
+transients. Test a gate that uses support changes before fitting another
+residual, and measure its activation on training-only nominal starts.
+
+The search report is in `build/amp-live-touchdown/search.json`. The
+loadable checkpoint and validation reports are in
+`build/amp-live-touchdown-fit`.
+
+```powershell
+python -m physical_actors.train.recovery_residual --bank build/amp-recovery-bank-19976.json --parent build/amp-quiet-ppo-8144/model_100.pt --output build/amp-live-touchdown-new
+python -m physical_actors.eval.handoff --backend cpu --checkpoint build/amp-quiet-ppo-8144/model_100.pt --comparison build/amp-live-touchdown-new/model.pt --validation-panel build/amp-phase-pilot/validation.json --balance-diagnostics --output build/amp-live-touchdown-new/kick.json
+python -m physical_actors.eval.standing --backend cpu --checkpoint build/amp-live-touchdown-new/model.pt --scenario nominal --split val --episodes 64 --output build/amp-live-touchdown-new/quiet.json
+```
+
 The histories below cover the provisional rig.
 
 ## Dummy asset inspection

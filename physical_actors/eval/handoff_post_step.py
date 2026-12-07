@@ -37,6 +37,11 @@ def load_boundary(step, physics_dt, decimation):
     return (last_tick + decimation - 1) // decimation
 
 
+def touchdown_boundary(step, physics_dt, decimation):
+    tick = round(step["touchdown_s"] / physics_dt)
+    return (tick + decimation - 1) // decimation
+
+
 def branch_score(env, trace, row, boundary):
     motion, forces, speeds = trace
     start = boundary * env.cfg.decimation
@@ -46,7 +51,7 @@ def branch_score(env, trace, row, boundary):
     return score
 
 
-def collect(env, actor, rows, trials):
+def collect(env, actor, rows, trials, *, at_touchdown=False):
     snapshots = []
     touched = np.zeros(env.num_envs, dtype=bool)
     limit = round(EPISODE_SECONDS / env.dt)
@@ -69,9 +74,11 @@ def collect(env, actor, rows, trials):
     scores = score_replay(env, [a[:end] for a in motion], forces[:end], speeds[:end])
     starts = []
     rejected = []
+    boundary_for = touchdown_boundary if at_touchdown else load_boundary
+    order_key = "touchdown_s" if at_touchdown else "load_start_s"
     for i, (row, score) in enumerate(zip(rows, scores[:len(rows)], strict=True)):
-        for event in sorted(score["load_bearing_steps"], key=lambda event: event["load_start_s"]):
-            boundary = load_boundary(event, env.cfg.physics_dt, env.cfg.decimation)
+        for event in sorted(score["load_bearing_steps"], key=lambda event: event[order_key]):
+            boundary = boundary_for(event, env.cfg.physics_dt, env.cfg.decimation)
             if boundary >= limit or snapshots[boundary][1][i] or snapshots[boundary][2][i]:
                 rejected.append(dict(id=row["id"], step=event, control_boundary=boundary,
                                      reason="no_following_control" if boundary >= limit

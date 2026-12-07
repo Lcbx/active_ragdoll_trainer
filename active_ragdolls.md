@@ -184,13 +184,21 @@ the 24-start action panel for a candidate that passes validation.
 
 The touchdown imitation pilot replayed all 18 motor demonstrations.
 Its best fit stepped and held on one of 24 validation kicks and kept
-8 of 64 quiet holds, down from 51 for the expanded warm start. Keep the
-standing checkpoint. The next pilot should collect live post-touchdown
-states from learner rollouts on training kicks, verify motor corrections
-from those states, and fit a bounded residual with the standing
-controller frozen. Keep the 16-tick kick validation and quiet-standing
-checks before opening the reserved action panel.
+8 of 64 quiet holds, down from 51 for the expanded warm start.
 [AMP settling pilot](physical_actors/actors/humanoid/README.md#amp-touchdown-settling-pilot)
+
+The narrow-target AMP standing actor produced 12 qualifying touchdowns
+on 48 training kicks. Bounded motor corrections restored quiet foot
+support on five starts during CPU replay across two training headings.
+The fitted residual reproduced none of these saves and recorded zero
+step-and-hold validation kicks. It retained 4 of 64 nominal holds
+against 49 for the frozen standing actor. Keep the standing checkpoint
+and leave the action panel reserved. The gate enabled in the first
+second on all nominal trials. Before another fit, verify more
+touchdown saves across headings and test a support-transition gate on
+training-only quiet starts. Use closed-loop hold outcomes to select
+a candidate.
+[Live-touchdown residual](physical_actors/actors/humanoid/README.md#amp-residual-from-live-touchdowns)
 
 Warm-start PPO from the selected standing checkpoint with the current network. Mix quiet starts with
 recoverable kicks and moving handoffs near the measured boundary.
