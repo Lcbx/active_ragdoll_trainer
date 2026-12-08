@@ -10,7 +10,8 @@ from physical_actors.actors.humanoid.amp import AMP_RIG
 from physical_actors.actors.recovery_correction import RECOVERY_CORRECTION_ACTOR, RecoveryCorrectionActor, correction_contract
 from physical_actors.checkpoints import Checkpoint
 from physical_actors.eval.standing import standing_actor
-from physical_actors.train.recovery_correction import saved_branches
+from physical_actors.train.recovery_correction import SAMPLE_MIX, extra_sources, sampling, saved_branches
+from physical_actors.train.recovery_takeover import demonstration_group
 from physical_actors.train.standing import ppo_config
 
 
@@ -80,6 +81,52 @@ def test_saved_learner_branches_must_match_the_training_panel():
     row["id"] = 20
     with pytest.raises(ValueError, match="distinct CPU-verified learner branches"):
         saved_branches(report, cases, dt=1 / 60, seconds=7.)
+
+
+def test_fall_sampling_preserves_legacy_and_zero_quiet():
+    names, weights = sampling(0.)
+    assert weights == SAMPLE_MIX
+    names, weights = sampling(.2)
+    assert dict(zip(names, weights, strict=True))["falls"] == .2
+    assert dict(zip(names, weights, strict=True))["quiet"] == 0.
+    assert sum(weights) == pytest.approx(1.)
+    with pytest.raises(ValueError, match="fall weight"):
+        sampling(1.)
+    with pytest.raises(ValueError, match="at least one"):
+        sampling(.001)
+    assert demonstration_group("air_to_ground", True, split_falls=True) == 3
+    assert demonstration_group("air_to_ground", False, split_falls=True) == 3
+    assert demonstration_group("off_balance", True, split_falls=True) == 0
+    assert demonstration_group("action_pose", True, split_falls=True) == 1
+    assert demonstration_group("air_to_ground", True) == 0
+
+
+def test_extra_sources_validate_each_bank_and_reject_duplicate_starts(monkeypatch):
+    import physical_actors.train.recovery_correction as module
+
+    timing = dict(versions={}, joints=[], seconds=7, search={"seed": 1})
+    banks = {"bank1": {"start": dict(family="air_to_ground", value=1)},
+             "bank2": {"start": dict(family="air_to_ground", value=2)}}
+    reports = {"report1": timing | {"bank_hash": "bank1"}, "report2": timing | {"bank_hash": "bank2"}}
+    monkeypatch.setattr(module, "snapshot", lambda path: ((banks | reports)[path], {"sha256": path}))
+
+    def verified(report, bank, bank_hash, parent_hash):
+        if report["bank_hash"] != bank_hash or parent_hash != "parent":
+            raise ValueError("wrong bank")
+        return [dict(id=0, start=bank["start"])]
+
+    monkeypatch.setattr(module, "training_examples", verified)
+    sources = extra_sources(["bank1", "bank2"], ["report1", "report2"], timing, "parent", [])
+    assert [source[1]["sha256"] for source in sources] == ["bank1", "bank2"]
+    with pytest.raises(ValueError, match="supplied together"):
+        extra_sources(["bank1", "bank2"], ["report1"], timing, "parent", [])
+    with pytest.raises(ValueError, match="wrong bank"):
+        extra_sources(["bank1", "bank2"], ["report1", "report1"], timing, "parent", [])
+    with pytest.raises(ValueError, match="duplicate"):
+        extra_sources(["bank1", "bank1"], ["report1", "report1"], timing, "parent", [])
+    reports["report2"] = reports["report2"] | {"seconds": 8}
+    with pytest.raises(ValueError, match="replay configuration"):
+        extra_sources(["bank1", "bank2"], ["report1", "report2"], timing, "parent", [])
 
 
 def test_gate_floor_is_recorded_and_restored():

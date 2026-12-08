@@ -3,8 +3,10 @@ import pytest
 
 from physical_actors.eval.handoff import development_cases, frozen_state_error, load_bearing_steps, score_motion
 from physical_actors.eval.handoff_actions import (
-    action_batches, action_cases, amp_test_cases, mirrored, training_kick_vectors, validation_cases,
+    VALIDATION_ACTION_OFFSETS, action_batches, action_cases, amp_test_cases, mirrored, training_kick_vectors,
+    validation_cases,
 )
+from physical_actors.eval.tilted_falls import batches as tilted_fall_batches
 from physical_actors.tasks.recovery import (
     STEP_TRAINING_PANEL, TRAIN_TICKS, VALIDATION_TICKS, step_training_cases, training_pools,
 )
@@ -116,6 +118,14 @@ def test_amp_confirmation_uses_independent_actions_and_takeover_times():
             assert left["target_offsets_rad"] == mirrored(right["target_offsets_rad"])
 
 
+def test_validation_action_poses_are_disjoint_from_training_and_confirmation():
+    validation = action_cases((26, 38), passive_times=(6, 12), prototypes=VALIDATION_ACTION_OFFSETS)
+    others = action_cases((28, 36)) + amp_test_cases()
+    assert {row["drive_steps"] for row in validation}.isdisjoint(row["drive_steps"] for row in others)
+    assert {tuple(sorted(row["target_offsets_rad"].items())) for row in validation}.isdisjoint(
+        tuple(sorted(row["target_offsets_rad"].items())) for row in others)
+
+
 def test_amp_touchdown_sweep_adds_training_headings_outside_validation():
     def headings(kicks):
         x, y, _ = np.asarray(list(kicks)).T
@@ -127,6 +137,52 @@ def test_amp_touchdown_sweep_adds_training_headings_outside_validation():
     assert len(added) == 6
     assert added.isdisjoint(headings(kick for batch in training_kick_vectors() for kick in batch))
     assert added.isdisjoint(row["kick_heading_deg"] for row in validation_cases())
+
+
+@pytest.mark.parametrize("difficulty", ("moderate", "hard"))
+def test_tilted_fall_panels_use_separate_start_conditions(difficulty):
+    train, val = ([row for batch in tilted_fall_batches(split, difficulty) for row in batch]
+                  for split in ("train", "val"))
+    assert len(train) == len(val) == 24
+    for key in ("initial_tilt_deg", "fall_heading_deg", "passive_steps", "lift_m"):
+        assert {row[key] for row in train}.isdisjoint(row[key] for row in val)
+    for row in train + val:
+        assert row["family"] == "air_to_ground"
+        assert np.linalg.norm(row["initial_angular_velocity_rad_s"]) > 0
+        assert np.linalg.norm(row["kick_world_delta_v_mps"]) > 0
+
+
+def test_moving_fall_screen_records_rejected_sources(monkeypatch):
+    from physical_actors.eval import tilted_falls
+
+    states = [dict(family=f"action-{i}", handoff_qpos=[i], handoff_dof_velocity=[i]) for i in range(4)]
+    batch = [{}, {}]
+
+    def record(_, rows):
+        if rows[0]["source_action_index"] == 0:
+            raise ValueError("screened start 0 has a collision on the active backend")
+        if rows[0]["source_action_index"] == 1:
+            raise RuntimeError("invalid handoff after 14 passive ticks at row 0")
+
+    monkeypatch.setattr(tilted_falls, "_record_handoffs", record)
+    tilted_falls.record_moving_batch(None, batch, states, 0)
+    assert batch[0]["source_action_index"] == 2
+    assert batch[0]["rejected_source_action_indices"] == [0, 1]
+    assert batch[1]["rejected_source_action_indices"] == []
+
+    monkeypatch.setattr(tilted_falls, "_record_handoffs", lambda *_: (_ for _ in ()).throw(RuntimeError("solver fault")))
+    with pytest.raises(RuntimeError, match="solver fault"):
+        tilted_falls.record_moving_batch(None, [{}], states, 0)
+
+
+def test_moving_validation_rejects_training_action_sources(monkeypatch):
+    from physical_actors.eval import tilted_falls
+
+    with pytest.raises(ValueError, match="separate validation action panel"):
+        tilted_falls.freeze("val", "cpu", moving=True)
+    monkeypatch.setattr(tilted_falls, "snapshot", lambda _: (dict(panel="amp_action_validation_44", split="train"), {}))
+    with pytest.raises(ValueError, match="separate motor-driven action validation panel"):
+        tilted_falls.freeze("val", "cpu", moving=True, action_panel_path="source.json")
 
 
 @pytest.mark.parametrize("actual", (None, [np.nan, 0.5], [0.0], [0.001, 0.5]))

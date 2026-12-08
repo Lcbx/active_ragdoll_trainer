@@ -6200,3 +6200,142 @@ checkpoint remains the comparison candidate. No new held-out test was used.
 The upright drops are not tumbling falls. The training scripts, banks,
 checkpoints and detailed reports are in gitignored `build/amp-gate-floor-45`,
 `build/amp-extra-action-45`, and `build/amp-extra-action-timing-45.json`.
+
+### Tilted airborne handoffs
+
+Generate a training bank by extending an existing AMP development bank, and
+generate validation starts separately. Add `--difficulty hard` to either
+command for the higher drop and larger initial rotation.
+
+```powershell
+python -m physical_actors.eval.tilted_falls --split train --bank build/amp-disturbed-bank-43.json --output build/tilted-train.json
+python -m physical_actors.eval.tilted_falls --split val --output build/tilted-val.json
+python -m physical_actors.eval.frozen_recovery --panel build/tilted-val.json --split val --checkpoint build/amp-action-priority-44/model_80.pt --backend cpu --seconds 7 --output build/tilted-val-results.json
+```
+
+The actor starts in a rotated neutral pose above the floor with initial root
+angular velocity and a horizontal kick, then falls passively until takeover.
+Only the reset state is set directly. The recorded full contact snapshot
+supports frozen-state replay. The live-prefix handoff viewer does not yet
+replay the initial angular velocity for these panels. These samples do not
+cover arbitrary action poses or a complete fall.
+
+A seed-44 imitation pilot added 13 CPU-verified moderate tilted-fall
+demonstrations to the earlier training examples. The correction search found
+no strict holds on the 24 harder training starts. The following validation
+counts are strict holds, with stepping holds in parentheses. All four panels
+use full recorded contact observations.
+
+| Checkpoint | Tilted / 24 | Kicks / 24 | Upright drops / 48 | Actions / 24 |
+| --- | ---: | ---: | ---: | ---: |
+| Existing seed 44, epoch 80 | 0 (0) | 3 (0) | 17 (7) | 10 (3) |
+| Tilted pilot, epoch 5 | 0 (0) | 8 (2) | 12 (1) | 10 (3) |
+| Tilted pilot, epoch 20 | 1 (1) | 6 (0) | 13 (2) | 4 (1) |
+| Tilted pilot, epoch 80 | 1 (1) | 3 (1) | 15 (7) | 4 (1) |
+
+No checkpoint improves the full validation balance: the best kick result
+loses drop recoveries, while the later fits lose action recoveries. These
+are validation results, not a held-out test. The pilot artifacts are in
+gitignored `build/amp-tilted-imitation-46` and `build/amp-tilted-timing-46b.json`.
+By default airborne stepping demonstrations share the kick-step sample pool;
+the correction trainer can instead sample them separately with `--fall-weight`.
+
+### Moving-limb fall sampling pilot
+
+`tilted_falls --moving` extends a training bank with 24 starts using limb
+positions and velocities from four training action handoffs (turn and reach),
+combined with tilted roots, angular velocity and horizontal motion. The state
+is initialized at reset, collision checked, and then evolves passively. These
+are synthetic combinations, not complete recorded action-to-fall trajectories.
+The live-prefix viewer does not restore the initial limb or root angular
+velocities; evaluate these starts with the frozen-state evaluator instead.
+
+A three-round search found six CPU-verified takeover holds among these starts
+and two touchdown holds. Two seed-44 fits added the six takeover demonstrations
+to the original training data, sampling their correction prefixes at 12.5%
+or 25% of each batch. The remaining pools retained their relative weights;
+settling samples remain shared and quiet examples have zero weight. The
+following strict validation holds include stepping holds in parentheses.
+
+| Checkpoint | Tilted / 24 | Kicks / 24 | Upright drops / 48 | Actions / 24 |
+| --- | ---: | ---: | ---: | ---: |
+| Existing seed 44, epoch 80 | 0 (0) | 3 (0) | 17 (7) | 10 (3) |
+| Fall 12.5%, epoch 5 | 1 (0) | 5 (2) | 14 (2) | 10 (4) |
+| Fall 12.5%, epoch 20 | 0 (0) | 6 (2) | 6 (5) | 6 (3) |
+| Fall 12.5%, epoch 80 | 0 (0) | 5 (2) | 13 (7) | 4 (0) |
+| Fall 25%, epoch 5 | 0 (0) | 7 (2) | 13 (2) | 7 (1) |
+| Fall 25%, epoch 20 | 1 (1) | 4 (0) | 10 (5) | 3 (2) |
+| Fall 25%, epoch 80 | 0 (0) | 8 (3) | 8 (3) | 5 (3) |
+
+The early 12.5% fit improved kick and action stepping holds, but lost five
+drop stepping holds. No fit is a clear replacement across the scenarios, and
+the tilted results remain poor. These are single-seed validation results, not
+an independent held-out confirmation. Reports are in gitignored
+`build/amp-moving-fall-125-47`; training data and timing search are in
+`build/amp-moving-falls-47.json` and `build/amp-moving-timing-47.json`.
+
+### Separate moving-pose fall validation and expanded training starts
+
+Moving validation starts are generated from the separate action validation
+panel, with different action families and fall headings from training. The
+generator checks the source split and simulator identity, records its source
+hash, and checks reset collisions and post-passive joint limits. When a
+combination fails, it tries another same-split source and records rejected
+source indices. This produces a screened, selected panel, so its scores do
+not describe the rejected starts.
+
+```powershell
+python -m physical_actors.eval.tilted_falls --split val --moving --action-panel build/amp-action-validation-contact-46.json --output build/moving-fall-validation.json
+python -m physical_actors.eval.tilted_falls --split train --bank build/amp-moving-falls-47.json --moving --source-offset 4 --output build/moving-fall-expanded.json
+```
+
+The 24-case validation panel used overhead reaches, side bends and forward
+strides, and rejected 13 source combinations. Under the seven-second strict
+criterion, the existing seed-44 actor recovered 2/24, including one stepping
+hold; the 12.5% fall-weighted epoch-5 actor also recovered 2/24, both with
+stepping holds. One recovery was shared, one was unique to each actor, and
+neither recovered the other 21. The result is a validation comparison, not
+evidence of reliable general fall recovery.
+
+An expanded 24-case training panel used turn, reach and single-support
+transition sources, and rejected six source combinations. All its starts
+were distinct from the earlier moving-fall panel. A three-round bounded
+correction search verified seven takeover holds on CPU, four with steps, and
+five touchdown holds. These are additional training examples; no new model
+was fitted from them. The 24-case search is not proof that the other starts
+are unrecoverable. Panels and reports are in gitignored
+`build/amp-moving-validation-48.json`, `build/amp-moving-validation-48-results.json`,
+`build/amp-moving-expanded-train-48.json` and
+`build/amp-moving-expanded-timing-48.json`.
+### Combined moving-fall demonstrations, seed 44
+
+The correction trainer accepts repeated `--extra-bank` and
+`--extra-timing-report` pairs. Each report must match its own bank, the
+original replay settings and parent; duplicate starts are rejected. The run
+records each source and its verified case IDs. We combined six previously
+verified moving-fall takeovers with seven new ones, alongside 24 original
+takeovers and 25 learner branches. Both fits used seed 44, the same frozen
+standing parent and 5, 20 and 80 epochs, with fall sampling at 12.5% or 25%.
+Quiet examples had zero training weight.
+
+Each value below is strict holds, with holds including a load-bearing step in
+parentheses. All panels use full contact snapshots and seven-second CPU
+replays. These are development results, not held-out confirmation.
+
+| Checkpoint | Moving falls /24 | Tilted falls /24 | Kicks /24 | Action poses /24 | Upright drops /48 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Existing action model 80 | 2 (1) | 0 (0) | 3 (0) | 10 (3) | 17 (7) |
+| Existing fall 12.5% model 5 | 2 (2) | 1 (0) | 5 (2) | 10 (4) | 14 (2) |
+| Combined 12.5% model 5 | 1 (0) | 0 (0) | 8 (0) | 6 (2) | 13 (2) |
+| Combined 12.5% model 20 | 0 (0) | 0 (0) | 4 (1) | 3 (1) | 4 (0) |
+| Combined 12.5% model 80 | 3 (3) | 1 (1) | 4 (0) | 6 (4) | 11 (2) |
+| Combined 25% model 5 | 1 (0) | 2 (1) | 7 (2) | 5 (1) | 9 (0) |
+| Combined 25% model 20 | 2 (2) | 1 (1) | 8 (3) | 7 (3) | 8 (2) |
+| Combined 25% model 80 | 2 (1) | 0 (0) | 6 (1) | 5 (2) | 13 (7) |
+
+Models and panel reports are under `build/amp-moving-combined-125-49` and
+`build/amp-moving-combined-250-49`; all five comparison reports are in the
+first directory. The screened moving-fall panel excludes source states that
+failed initial collision or joint-limit checks. These small, single-seed
+results show a tradeoff, not reliable general recovery. No new test panel
+was consumed.

@@ -1,6 +1,7 @@
 """Fit the bounded AMP recovery correction from verified training replays."""
 
 import argparse
+import json
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -28,8 +29,47 @@ from physical_actors.train.standing import _git_state
 SAMPLE_MIX = (0.08, 0.32, 0.10, 0.15, 0., 0.35)
 
 
+def sampling(fall_weight):
+    if not 0 <= fall_weight < 1:
+        raise ValueError("fall weight must be at least zero and less than one")
+    if not fall_weight:
+        return POOL_NAMES, SAMPLE_MIX
+    if round(256 * fall_weight) == 0:
+        raise ValueError("fall weight must select at least one example per batch")
+    return (*POOL_NAMES[:-1], "falls", POOL_NAMES[-1]), (
+        *(weight * (1 - fall_weight) for weight in SAMPLE_MIX[:-1]), fall_weight,
+        SAMPLE_MIX[-1] * (1 - fall_weight))
+
+
 def hashes(record):
     return tuple(record[key]["sha256"] for key in ("parent", "bank", "timing_report"))
+
+
+def extra_sources(bank_paths, report_paths, timing, parent_hash, original_cases):
+    def paths(value):
+        return [] if value is None else list(value) if isinstance(value, (list, tuple)) else [value]
+
+    banks, reports = paths(bank_paths), paths(report_paths)
+    if len(banks) != len(reports):
+        raise ValueError("extra bank and timing report must be supplied together for each source")
+    seen = {json.dumps(case["start"], sort_keys=True) for case in original_cases}
+    sources = []
+    for bank_path, report_path in zip(banks, reports, strict=True):
+        bank, bank_meta = snapshot(bank_path)
+        report, report_meta = snapshot(report_path)
+        cases = training_examples(report, bank, bank_meta["sha256"], parent_hash)
+        if (report["versions"] != timing["versions"] or report["joints"] != timing["joints"]
+                or report["seconds"] != timing["seconds"]
+                or report["search"]["seed"] != timing["search"]["seed"]
+                or any(case["start"]["family"] not in ("action_pose", "air_to_ground") for case in cases)):
+            raise ValueError("extra action or fall demonstrations must match the original replay configuration")
+        for case in cases:
+            key = json.dumps(case["start"], sort_keys=True)
+            if key in seen:
+                raise ValueError("duplicate training handoff across demonstration sources")
+            seen.add(key)
+        sources.append((bank, bank_meta, report_meta, cases))
+    return sources
 
 
 def saved_branches(search, cases, dt, seconds):
@@ -58,9 +98,9 @@ def saved_branches(search, cases, dt, seconds):
 
 
 @torch.no_grad()
-def label_diagnostics(actor, pools):
+def label_diagnostics(actor, pools, names=POOL_NAMES):
     diagnostics = {}
-    for name, (obs, target) in zip(POOL_NAMES, pools, strict=True):
+    for name, (obs, target) in zip(names, pools, strict=True):
         baseline = actor.base(obs).clamp(-1, 1)
         gate = actor.gate(obs)
         # Project each label onto the action range attainable at this observation.
@@ -75,6 +115,7 @@ def label_diagnostics(actor, pools):
 
 
 def train(args):
+    names, sample_mix = sampling(getattr(args, "fall_weight", 0.))
     if args.output.exists():
         raise FileExistsError(args.output)
     parent, learner = (load_checkpoint(path) for path in (args.parent, args.learner))
@@ -85,21 +126,8 @@ def train(args):
     search, search_meta = snapshot(args.relabel_run / "search.json")
     source, source_meta = snapshot(args.relabel_run / "run.json")
     cases = training_examples(timing, bank, bank_meta["sha256"], parent_meta["sha256"])
-    extra_bank_path = getattr(args, "extra_bank", None)
-    extra_report_path = getattr(args, "extra_timing_report", None)
-    if bool(extra_bank_path) != bool(extra_report_path):
-        raise ValueError("extra bank and timing report must be supplied together")
-    extra = None
-    if extra_bank_path:
-        extra_bank, extra_bank_meta = snapshot(extra_bank_path)
-        extra_report, extra_report_meta = snapshot(extra_report_path)
-        extra_cases = training_examples(extra_report, extra_bank, extra_bank_meta["sha256"], parent_meta["sha256"])
-        if (extra_report["versions"] != timing["versions"] or extra_report["joints"] != timing["joints"]
-                or extra_report["seconds"] != timing["seconds"]
-                or extra_report["search"]["seed"] != timing["search"]["seed"]
-                or any(case["start"]["family"] != "action_pose" for case in extra_cases)):
-            raise ValueError("extra action demonstrations must match the original replay configuration")
-        extra = (extra_bank, extra_bank_meta, extra_report_meta, extra_cases)
+    extra = extra_sources(getattr(args, "extra_bank", None), getattr(args, "extra_timing_report", None),
+                          timing, parent_meta["sha256"], cases)
     ppo = deepcopy(parent.state["identity"]["ppo"])
     if (parent.contract["actor"] != AMP_RIG or "wide_leg_targets" in parent.contract
             or ppo["actor"]["class_name"] != "MLPModel" or ppo["obs_groups"]["actor"] != ["actor"]):
@@ -138,23 +166,24 @@ def train(args):
     ppo["actor"]["class_name"] = RECOVERY_CORRECTION_ACTOR
     ppo["obs_groups"]["actor"].extend(ACTOR_OBSERVATION_GROUPS)
     original_ids = [case["id"] for case in cases]
-    if extra:
-        cases = cases + extra[3]
+    for extra_source in extra:
+        cases = cases + extra_source[3]
     trials = [(seed, 0.)] * len(cases) + [standing_trial(quiet_seed) for quiet_seed in QUIET_SEEDS]
     starts = [case["start"] for case in cases]
     torch.manual_seed(args.seed)
     with standing_session(trials, checkpoint=parent, recovery_observations=True, limb_observations=True, **session) as (
             env, base, _, versions, _):
-        if extra and any(extra[0].get(key) != value for key, value in panel_identity(env, versions, "cpu").items()):
+        if any(any(source[0].get(key) != value for key, value in panel_identity(env, versions, "cpu").items())
+               for source in extra):
             raise ValueError("extra training bank does not match the replay setup")
-        _, pools = demonstration(env, base, None, cases, trials, seconds)
+        _, pools = demonstration(env, base, None, cases, trials, seconds, split_falls="falls" in names)
         pools.append(learner_pool)
         contract = parent.contract | {key: env.contract[key] for key in ACTOR_OBSERVATION_GROUPS.values()}
         floor = getattr(args, "gate_floor", 0.)
         contract["recovery_correction"] = correction_contract(contract | {"recovery_correction": {"gate_floor": floor}})
         actor = RecoveryCorrectionActor(base, contract).to(env.device).eval()
         initial = deepcopy(actor.head.state_dict())
-        labels = label_diagnostics(actor, pools)
+        labels = label_diagnostics(actor, pools, names)
         print(f"Verified {len(starts)} takeover demonstrations, label diagnostics {labels}", flush=True)
 
         args.output.mkdir(parents=True)
@@ -162,23 +191,29 @@ def train(args):
         (args.output / "contract.json").write_bytes(encoded)
         run = dict(**inputs, learner=learner_meta, relabel_search=search_meta, relabel_run=source_meta, versions=versions,
                    seed=args.seed, fit_device=args.fit_device, replay_backend="cpu", replay_seconds=seconds,
-                   quiet_seeds=list(QUIET_SEEDS), epochs=args.epochs, steps_per_epoch=32, batch_size=256,
-                   learning_rate=args.learning_rate, sample_mix=dict(zip(POOL_NAMES, SAMPLE_MIX, strict=True)),
+                   quiet_seeds=list(QUIET_SEEDS), epochs=args.epochs, steps_per_epoch=32,
+                   batch_size=sum(round(256 * weight) for weight in sample_mix),
+                   learning_rate=args.learning_rate, sample_mix=dict(zip(names, sample_mix, strict=True)),
                    code=_git_state())
         if extra:
-            run.update(extra_bank=extra[1], extra_timing_report=extra[2])
+            run["extra_sources"] = [dict(bank=source[1], timing_report=source[2],
+                                         cases=[case["id"] for case in source[3]]) for source in extra]
+            if len(extra) == 1:
+                run.update(extra_bank=extra[0][1], extra_timing_report=extra[0][2])
         write_json(args.output / "run.json", run)
         identity = parent.state["identity"] | dict(contract_sha256=sha256(encoded).hexdigest(),
                                                    ppo=ppo, recovery_correction=run, versions=versions)
         results = dict(split="train", cases=original_ids, label_diagnostics=labels, fits=[])
         if extra:
-            results["extra_cases"] = [case["id"] for case in extra[3]]
+            results["extra_sources"] = run["extra_sources"]
+            if len(extra) == 1:
+                results["extra_cases"] = [case["id"] for case in extra[0][3]]
         for epoch in [0, *args.epochs]:
             actor.head.load_state_dict(initial)
             errors = None
             if epoch:
                 errors = fit(actor, pools, seed=args.seed, epochs=epoch, device=args.fit_device,
-                             learning_rate=args.learning_rate, sample_mix=SAMPLE_MIX)
+                             learning_rate=args.learning_rate, sample_mix=sample_mix)
                 actor.to(env.device)
             scores, _ = rollout(env, actor, starts, trials, seconds=seconds)
             for name, tensor in actor.base.state_dict().items():
@@ -186,7 +221,7 @@ def train(args):
             save_state(args.output / f"model_{epoch}.pt",
                        dict(iter=epoch, identity=identity, actor_state_dict=actor.state_dict()))
             results["fits"].append(dict(epoch=epoch, scores=scores,
-                                        action_rmse=dict(zip(POOL_NAMES, errors, strict=True)) if errors else None))
+                                        action_rmse=dict(zip(names, errors, strict=True)) if errors else None))
             handoffs = scores[:len(starts)]
             holds = sum(map(usable, handoffs))
             steps = sum(usable(score) and bool(score["load_bearing_steps"]) for score in handoffs)
@@ -205,12 +240,14 @@ def main():
     parser.add_argument("--seed", type=int, default=43)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--gate-floor", type=float, default=0., help="Minimum correction gate activation")
-    parser.add_argument("--extra-bank", type=Path)
-    parser.add_argument("--extra-timing-report", type=Path)
+    parser.add_argument("--fall-weight", type=float, default=0., help="Fraction of batches drawn from a separate fall pool")
+    parser.add_argument("--extra-bank", type=Path, action="append")
+    parser.add_argument("--extra-timing-report", type=Path, action="append")
     args = parser.parse_args()
     if (args.epochs != sorted(set(args.epochs)) or args.epochs[0] < 1
             or not 0 <= args.seed < 1_000_000 or not 0 < args.learning_rate < 1
-            or not 0 <= args.gate_floor < 1):
+            or not 0 <= args.gate_floor < 1 or not 0 <= args.fall_weight < 1
+            or (args.fall_weight > 0 and round(256 * args.fall_weight) == 0)):
         parser.error("use increasing positive epochs, a training seed and a learning rate below one")
     train(args)
 

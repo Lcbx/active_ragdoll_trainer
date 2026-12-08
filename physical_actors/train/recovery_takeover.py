@@ -28,6 +28,14 @@ POOLS = ("kick_steps", "moving_pose_steps", "in_place", "settling", "quiet")
 SAMPLE_MIX = (0.25, 0.25, 0.25, 0.25, 0.)
 
 
+def demonstration_group(family, stepped, *, split_falls=False):
+    if split_falls and family == "air_to_ground":
+        return 3
+    if stepped:
+        return 1 if family == "action_pose" else 0
+    return 2
+
+
 def training_examples(report, bank, bank_hash, parent_hash):
     search = report["search"]
     if (report["split"] != "train" or bank["split"] != "train" or bank["panel"] != MOTOR_DEVELOPMENT_PANEL
@@ -52,7 +60,7 @@ def training_examples(report, bank, bank_hash, parent_hash):
 
 
 @torch.no_grad()
-def demonstration(env, parent, warm, cases, trials, seconds):
+def demonstration(env, parent, warm, cases, trials, seconds, *, split_falls=False):
     count = len(cases)
     motors = motor_indices(env.contract)
     knots = env.neutral.new_tensor([case["takeover"]["knots"] if case["takeover"]["knots"] is not None
@@ -77,7 +85,7 @@ def demonstration(env, parent, warm, cases, trials, seconds):
         return label
 
     scores, _ = rollout(env, teacher, [case["start"] for case in cases], trials, seconds=seconds)
-    groups = [[], [], []]
+    groups = [[], [], [], []] if split_falls else [[], [], []]
     for i, (case, score) in enumerate(zip(cases, scores[:count], strict=True)):
         expected = case["takeover"]["score"]["load_bearing_steps"]
         if not usable(score) or len(score["load_bearing_steps"]) != len(expected):
@@ -85,16 +93,17 @@ def demonstration(env, parent, warm, cases, trials, seconds):
         # Verify the same stepping feet before assigning examples to a step pool.
         if [step["foot"] for step in score["load_bearing_steps"]] != [step["foot"] for step in expected]:
             raise RuntimeError(f"takeover demonstration {case['id']} changed stepping feet")
-        group = 2
-        if expected:
-            group = 1 if case["start"]["family"] == "action_pose" else 0
+        group = demonstration_group(case["start"]["family"], bool(expected), split_falls=split_falls)
         groups[group].append(i)
     if not all(groups):
-        raise ValueError("need successful kick steps, moving-pose steps and in-place recoveries")
+        raise ValueError("need successful kick steps, moving-pose steps and in-place recoveries"
+                         + (", plus falls for separate fall sampling" if split_falls else ""))
     obs, labels = torch.stack(observations), torch.stack(actions)
     prefix = len(offsets)
-    selections = [(slice(prefix), group) for group in groups]
+    selections = [(slice(prefix), group) for group in groups[:3]]
     selections.extend(((slice(prefix, None), slice(count)), (slice(None), slice(count, None))))
+    if split_falls:
+        selections.append((slice(prefix), groups[3]))
     pools = [(obs[ticks, rows].flatten(0, 1), labels[ticks, rows].flatten(0, 1))
              for ticks, rows in selections]
     return scores, pools

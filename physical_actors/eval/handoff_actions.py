@@ -44,6 +44,14 @@ AMP_TEST_OFFSETS = {
                         "thigh_r_x": 0.39, "thigh_r_z": 0.35, "shin_r_x": -0.56,
                         "foot_r_x": 0.20, "upper_arm_l_x": 0.37, "upper_arm_r_x": -0.44},
 }
+VALIDATION_ACTION_OFFSETS = {
+    "overhead_reach": {"chest_x": -0.22, "chest_y": 0.18, "upper_arm_r_x": 0.85,
+                       "upper_arm_r_z": 0.24, "lower_arm_r_x": 0.30, "thigh_r_x": 0.16},
+    "side_bend": {"chest_y": -0.26, "thigh_l_y": -0.22, "thigh_r_y": 0.24,
+                  "foot_r_y": -0.14, "upper_arm_l_y": -0.28, "upper_arm_r_x": 0.34},
+    "forward_stride": {"chest_z": 0.24, "thigh_l_x": 0.25, "thigh_r_x": -0.22,
+                       "shin_l_x": -0.42, "foot_l_x": 0.18, "upper_arm_l_x": -0.3},
+}
 
 
 def mirrored(offsets):
@@ -113,9 +121,29 @@ def _record_handoffs(env, batch, *, drive=False):
     import torch
 
     poses = env.reset_qpos.expand(len(batch), -1).clone()
+    for i, row in enumerate(batch):
+        if "source_action_qpos" in row:
+            source = poses.new_tensor(row["source_action_qpos"])
+            scale = row.get("source_action_scale", 1.)
+            poses[i, env.joint_qpos] += scale * (source[env.joint_qpos] - poses[i, env.joint_qpos])
     poses[:, 2] += poses.new_tensor([row.get("lift_m", 0.) for row in batch])
+    for i, row in enumerate(batch):
+        if "initial_tilt_deg" in row:
+            angle = radians(row["initial_tilt_deg"]) / 2
+            heading = radians(row["fall_heading_deg"])
+            poses[i, 3:7] = poses.new_tensor([cos(angle), cos(heading) * sin(angle),
+                                               sin(heading) * sin(angle), 0.])
     kicks = poses.new_tensor([row.get("kick_world_delta_v_mps", (0, 0, 0)) for row in batch])
     reset_fall(env, poses, kicks, 1)
+    if any("source_action_dof_velocity" in row for row in batch):
+        if not all("source_action_dof_velocity" in row for row in batch):
+            raise ValueError("a moving-pose batch requires velocities for every row")
+        velocity = poses.new_tensor([row["source_action_dof_velocity"] for row in batch])
+        scale = poses.new_tensor([row.get("source_action_scale", 1.) for row in batch])
+        env.robot.set_dofs_velocity(velocity[:, env.dofs] * scale[:, None], env.dofs)
+    if any("initial_angular_velocity_rad_s" in row for row in batch):
+        angular = poses.new_tensor([row.get("initial_angular_velocity_rad_s", (0, 0, 0)) for row in batch])
+        env.robot.set_dofs_velocity(angular, env.root_dofs[3:])
     if drive:
         prefix(env, batch, 1, settle_steps=SETTLE_STEPS, ramp_steps=RAMP_STEPS)
     elif all(row["family"] == "quiet" for row in batch):
@@ -137,9 +165,11 @@ def _record_handoffs(env, batch, *, drive=False):
             contact |= sample[..., 2] > env.cfg.contact_threshold_n
     qpos, velocity = env.robot.get_qpos(), env.robot.get_dofs_velocity()
     hinges = qpos[:, env.joint_qpos]
-    if (not qpos.isfinite().all() or not velocity.isfinite().all()
-            or ((hinges < env.low - 1e-4) | (hinges > env.high + 1e-4)).any()):
-        raise RuntimeError(f"invalid handoff after {batch[0]['passive_steps']} passive ticks")
+    invalid = (~qpos.isfinite().all(dim=1) | ~velocity.isfinite().all(dim=1)
+               | ((hinges < env.low - 1e-4) | (hinges > env.high + 1e-4)).any(dim=1))
+    if invalid.any():
+        row = int(invalid.nonzero()[0, 0])
+        raise RuntimeError(f"invalid handoff after {batch[0]['passive_steps']} passive ticks at row {row}")
     loads = env._ground_forces()[:, env.feet, 2].clamp_min(0) / env.weight_n
     for row, start, kick, pose, speed, load, force, flags in zip(
             batch, poses.tolist(), kicks.tolist(), qpos.tolist(), velocity.tolist(), loads.tolist(),
@@ -239,6 +269,22 @@ def freeze_validation(backend):
                     **panel_identity(env, versions, backend))
 
 
+def freeze_validation_actions(backend):
+    """Regenerate the separate motor-driven action validation panel."""
+    import torch
+
+    cases = action_cases((26, 38), passive_times=(6, 12), prototypes=VALIDATION_ACTION_OFFSETS)
+    seed = 4_523_000
+    trials = [(seed + i, 0.) for i in range(6)]
+    with standing_session(trials, checkpoint=None, ankle_feedback=False, episode_seconds=4., backend=backend,
+                          scenario="nominal", batch_dofs_info=True, rig=AMP_RIG) as (env, _, _, versions, _):
+        with torch.inference_mode():
+            for batch in action_batches(cases):
+                _record_handoffs(env, batch, drive=True)
+        return dict(panel="amp_action_validation_44", split="val", seed=seed, cases=cases,
+                    **panel_identity(env, versions, backend))
+
+
 def freeze_validation_falls(backend):
     """Freeze mild upright drops at timings and heights separate from training."""
     import torch
@@ -269,6 +315,7 @@ def main():
     split = parser.add_mutually_exclusive_group()
     split.add_argument("--training", action="store_true", help="Generate the MimicKit AMP recovery training starts")
     split.add_argument("--validation", action="store_true", help="Generate separate MimicKit AMP validation kicks")
+    split.add_argument("--validation-actions", action="store_true", help="Generate separate validation action poses")
     split.add_argument("--validation-falls", action="store_true", help="Generate separate mild upright validation drops")
     parser.add_argument("--touchdown-sweep", action="store_true",
                         help="Use additional oblique kick headings with --training")
@@ -278,7 +325,7 @@ def main():
         parser.error("--touchdown-sweep requires --training")
     if args.include_falls and not args.training:
         parser.error("--include-falls requires --training")
-    if (args.training or args.validation or args.validation_falls) and args.rig != AMP_RIG:
+    if (args.training or args.validation or args.validation_actions or args.validation_falls) and args.rig != AMP_RIG:
         parser.error("training and validation panels require the MimicKit AMP rig")
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
@@ -286,6 +333,8 @@ def main():
         panel = freeze_training(args.backend, touchdown_sweep=args.touchdown_sweep, include_falls=args.include_falls)
     elif args.validation:
         panel = freeze_validation(args.backend)
+    elif args.validation_actions:
+        panel = freeze_validation_actions(args.backend)
     elif args.validation_falls:
         panel = freeze_validation_falls(args.backend)
     else:

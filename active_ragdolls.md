@@ -323,10 +323,34 @@ the corrected results do not confirm those apparent gains. On 48 regenerated
 upright drops they held 16 and 17 cases, with seven stepping holds each,
 matching their earlier drop counts. These are validation panels, not a
 held-out test or a complete scenario assessment.
-The verified timing search now accepts airborne training starts, but the
-available airborne generator produces mild upright drops, not diverse
-tumbling poses. Generate and screen more realistic moving falls before
-claiming broader fall recovery. The legacy get-up and animation-reference
+The tilted-fall generator adds separate train and validation starts with a
+rotated neutral pose, initial angular velocity, horizontal motion, and a
+passive falling interval. Reset collisions and joint limits are checked,
+and the full contact observation is recorded at takeover. These are still
+synthetic starts, not examples of arbitrary action poses or complete falls.
+On 24 harder validation starts both existing correction candidates failed
+to hold; on 24 moderate validation starts they held one and zero cases.
+Adding 13 verified moderate fall demonstrations improved validation kicks
+at one checkpoint but reduced drop holds; later checkpoints recovered one
+tilted case while losing action-pose holds. The pilot did not produce an
+overall replacement. A moving-limb fall pilot used six CPU-verified takeover
+demonstrations and a separate fall sampling pool. The strongest early fit
+improved kick holds but reduced upright-drop stepping holds, and all fits held
+at most one moderate tilted validation start. A separate moving-limb fall
+validation panel gave both the existing and early fall-weighted candidate
+two strict holds in 24 cases, with one and two stepping holds respectively;
+21 cases were recovered by neither. An expanded, distinct training panel
+yielded seven CPU-verified takeover holds, four with steps. Combining these
+with the previous six verified moving-fall examples and training with 12.5%
+or 25% fall sampling did not produce an overall replacement. One checkpoint
+held three of 24 moving falls, all with steps, but only six of 24 action poses
+and 11 of 48 upright drops, versus ten and 17 for the existing comparison
+candidate. Another held eight of 24 kicks, three with steps, but seven action
+poses and eight drops. Preserve the earlier candidates and investigate how to
+retain action-pose and drop performance while improving fall recovery before
+consuming a new test panel.
+[Combined fall pilot](physical_actors/actors/humanoid/README.md#combined-moving-fall-demonstrations-seed-44)
+The legacy get-up and animation-reference
 pipelines still target the older rig and require an AMP retrofit for stages
 3 and 4.
 
