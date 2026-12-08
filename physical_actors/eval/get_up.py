@@ -147,8 +147,10 @@ def evaluate(bank, *, split, backend, seed, per_posture, checkpoint=None):
 
     if split not in ("val", "test") or per_posture < 1:
         raise ValueError("use a held-out split and a positive trial count per posture")
+    manifest_hash = file_sha256(bank / "manifest.json")
     with torch.inference_mode(), get_up_session(
         bank, split=split, backend=backend, seed=seed, num_envs=per_posture * len(POSTURES), checkpoint=checkpoint,
+        expected_manifest_sha256=manifest_hash,
     ) as (env, policy, loaded, versions, resolved_backend):
         rows = select_rows(env.postures, env.walking_frames, per_posture, seed)
         if len(rows) != env.num_envs:
@@ -169,7 +171,7 @@ def evaluate(bank, *, split, backend, seed, per_posture, checkpoint=None):
         env.reset_trials(rows, upright=True)
         upright = _rollout(env, None)
         report = dict(split=split, sample_seed=seed, bank=str(bank),
-                      bank_manifest_sha256=file_sha256(bank / "manifest.json"), backend=resolved_backend, versions=versions,
+                      bank_manifest_sha256=manifest_hash, backend=resolved_backend, versions=versions,
                       contract=env.contract["get_up"], rig_sha256=env.contract["mjcf_sha256"],
                       control_dt_s=env.dt, episode_seconds=env.cfg.episode_seconds, trials=trials,
                       upright_sanity=_summary([{"controllers": {"neutral_pd": row}} for row in upright], ("neutral_pd",)),

@@ -80,7 +80,7 @@ def branch(env, actor, starts, trials, *, knots=None, examples=None):
     return [score | {key: values[i].item() for key, values in tails.items()} for i, score in enumerate(scores)]
 
 
-def search(session, starts, rounds, backend, seed):
+def search(session, starts, rounds, backend, seed, *, replay=branch, rank=correction_value, label="Search"):
     rows = [row for start in starts for row in repeat(start, WIDTH)]
     trials = [(seed, 0.)] * len(rows)
     with session(trials, backend=backend) as (env, actor, _, _, _):
@@ -96,11 +96,11 @@ def search(session, starts, rounds, backend, seed):
             candidates[:, :ELITES] = archive
             candidates[:, -1] = 0
             candidates.clamp_(-MAX_ACTION_DELTA, MAX_ACTION_DELTA)
-            scores = branch(env, actor, rows, trials, knots=candidates.flatten(0, 1))
-            values = env.neutral.new_tensor([correction_value(score) for score in scores]).reshape(shape[:2])
+            scores = replay(env, actor, rows, trials, knots=candidates.flatten(0, 1))
+            values = env.neutral.new_tensor([rank(score) for score in scores]).reshape(shape[:2])
             archive = candidates[groups, values.topk(ELITES, dim=1).indices]
             saves = np.array([usable(score) for score in scores]).reshape(shape[:2]).sum(axis=1)
-            print(f"Search {iteration + 1}/{rounds}, {backend} strict saves per case {saves.tolist()}", flush=True)
+            print(f"{label} {iteration + 1}/{rounds}, {backend} strict saves per case {saves.tolist()}", flush=True)
         return archive.cpu()
 
 

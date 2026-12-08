@@ -194,43 +194,160 @@ The fitted residual reproduced none of these saves and recorded zero
 step-and-hold validation kicks. It retained 4 of 64 nominal holds
 against 49 for the frozen standing actor. Keep the standing checkpoint
 and leave the action panel reserved. The gate enabled in the first
-second on all nominal trials. Before another fit, verify more
-touchdown saves across headings and test a support-transition gate on
-training-only quiet starts. Use closed-loop hold outcomes to select
-a candidate.
+second on all nominal trials. A support-transition gate enabled on
+zero of 64 training-only quiet starts and caught all 19 eligible
+load-bearing touchdowns on the 48 training kicks. Four additional
+triggers did not sustain load. A separate oblique sweep verified nine
+more motor corrections. All 14 selected corrections recovered with a
+step when replayed from the original kick starts, using the first
+trigger and a bounded correction window.
 [Live-touchdown residual](physical_actors/actors/humanoid/README.md#amp-residual-from-live-touchdowns)
+[Support-transition gate](physical_actors/actors/humanoid/README.md#amp-support-transition-gate)
 
-Warm-start PPO from the selected standing checkpoint with the current network. Mix quiet starts with
-recoverable kicks and moving handoffs near the measured boundary.
-Reward progress toward a sustained upright, low-speed, foot-supported hold.
-Allow temporary crouch, arm swing, and support changes. Apply pose and
-stillness rewards most strongly near the final hold, with small costs for
-slip, jitter, and high loads. Count steps in evaluation.
+With equal motor limits and search budgets, the CPU replays held on
+24 of 24 training handoffs with corrections from takeover, 11 of 24
+when corrections waited for touchdown, and 3 of 24 with the frozen
+standing policy. Eight takeover holds included a load-bearing step.
+Of the 13 starts recovered only by takeover corrections, 11 never
+reached the touchdown trigger and two took a loaded step without
+settling. This supports training from full handoffs. The corrections
+were searched for each start and measure motor feasibility on this panel.
+[Paired correction timing](physical_actors/actors/humanoid/README.md#amp-correction-timing-from-complete-handoffs)
 
-Compare the following inputs at matched training budgets and initialization.
+The full-handoff imitation pilot added contact, clearance, and limb motion
+inputs while retaining the warm start's validation results. All 24 recorded
+corrections replayed. The short fits improved foot-only holds on unseen kicks
+from 2 to at most 6 of 24. Across all four fits, zero qualifying steps led to a
+hold. The best fit for quiet standing retained 39 of 64 holds, down from 49.
+Keep the frozen standing checkpoint and the reserved action panel.
+[Full-handoff imitation](physical_actors/actors/humanoid/README.md#amp-full-handoff-imitation-pilot)
 
-1. The original observation contract.
-2. Body contact flags, foot loads normalized by body weight, pelvis and
-   chest ground clearance, and ground-up expressed in the chest frame.
-   On the flat floor use world Z minus plane height. On terrain, query
-   along gravity against terrain only and use the ground normal for tilt.
-3. Foot and distal forearm positions relative to the pelvis and velocities of
-   those points in a yaw-aligned frame. Keep the vertical axis aligned to
-   gravity and define a heading fallback for a nearly vertical pelvis
-   forward axis.
+Relabeling learner states produced CPU-verified step-and-holds from 25 of
+26 training branch points. A one-epoch refit stepped into a hold on
+two validation kick headings, with 7 of 24 total foot-only holds. Quiet
+standing dropped to 30 of 64, and the longer refits recovered at most
+36 of 64 quiet starts. Keep the frozen standing actor as the default.
+[Learner-state imitation](physical_actors/actors/humanoid/README.md#amp-imitation-on-learner-states)
 
-Version additions and preserve the initial policy output by copying
-old normalization statistics and zeroing new first-layer columns. Use center
-of mass position and velocity, foot support geometry, and centroidal
-angular momentum as critic features and diagnostics. Limit capture-point
-estimates to suitable foot-supported states. Consider mass-weighted
-limb momentum, short observation history, or a wider MLP if the simpler
-inputs leave a diagnosed gap. If stepping is feasible but rare in training,
-try imitation from motor-driven examples and learner-visited states.
+The bounded correction kept the standing weights frozen and improved
+training to 8 of 24 step-and-holds. The fitted checkpoints reached at
+most one validation heading with a step-and-hold and at most 38 of 64
+quiet holds. The frozen actor held 49 of 64 quiet starts. Keep it as
+the default and leave the reserved action panel unopened.
+[Bounded recovery correction](physical_actors/actors/humanoid/README.md#amp-bounded-recovery-correction)
+
+A training-only support gate sweep found no setting that retained early
+warning for all eight verified steps while keeping substantial activation
+below 20% of early quiet-settling ticks. The quietest setting that warned
+on all eight activated on 55% of those ticks. Keep the standing checkpoint.
+[Support gate calibration](physical_actors/actors/humanoid/README.md#amp-support-gate-calibration)
+
+Removing the first control tick of the saved corrections reduced strict
+training holds from 24 to 16. Four of the eight original stepping cases
+retained a step with the same foot and a hold. Outcomes varied across
+later delays, so the sweep does not establish a single intervention
+deadline. [Delayed corrections](physical_actors/actors/humanoid/README.md#amp-delayed-corrections)
+
+Whole-body motion and momentum thresholds were compared on the same
+training starts. A tuned two-signal gate triggered during all eight
+stepping windows and on 20% of early quiet-hold ticks, but applying it
+to the saved corrections produced only seven holds and no stepping holds.
+The onset result alone is insufficient to justify a policy refit.
+[Whole-body gate diagnostic](physical_actors/actors/humanoid/README.md#amp-whole-body-gate-diagnostic)
+
+Keeping that trigger active for at least 18 control ticks improved the
+saved-correction replay to 14 holds and nine stepping holds. However, the
+same gate degraded the learned correction and triggered on every quiet
+training start. These are training-only results, not a deployable policy.
+[Correction continuity](physical_actors/actors/humanoid/README.md#amp-correction-continuity)
+
+A training-only comparison varied the quiet share of imitation examples
+between 25%, 50%, and 75%, while retaining all recovery pools. Each mix
+produced some training stepping holds, but selected checkpoints held only
+19–26 of 64 additional quiet headings, versus 47 for the standing actor.
+Changing the example mix alone did not preserve quiet standing. This did
+not test alternating PPO episodes.
+[Scenario mix pilot](physical_actors/actors/humanoid/README.md#amp-scenario-mix-pilot)
+
+Longer imitation fits produced some training stepping holds but did not
+preserve quiet standing. A 300-update mixed-scenario PPO run also lost
+quiet and recovery holds after its early checkpoints. Both gates reacted
+to the initial quiet-settling transient. More training on these objectives
+alone has not resolved the tradeoff.
+[Longer training screen](physical_actors/actors/humanoid/README.md#amp-longer-training-screen)
+
+A recovery-only curriculum excludes quiet resets and adds modest airborne
+starts. Its selected PPO checkpoint held 15/48 separate validation drops,
+versus 4/48 for the warm start, but produced no step-and-holds on 24
+validation kicks. A separate imitation fit without quiet examples held
+4/24 validation kicks (3 with steps) and 16/48 validation drops (7 with
+steps). These are single-seed validation results, not evidence of hard-fall
+protection or settled get-up. On 24 held-out action poses, both the selected
+correction and its parent achieved 6 foot-only recoveries, while the
+correction had 13 settled landings versus 6 for its parent. Longer PPO
+training lost stable holds.
+[Recovery-only curriculum](physical_actors/actors/humanoid/README.md#recovery-only-curriculum-seed-43)
+
+A moving-pose-weighted imitation fit improved the selected checkpoint's
+validation holds to 6/24 action poses, 9/24 kicks, and 17/48 upright
+drops; the earlier correction held 3, 4, and 16 respectively. On a new
+24-case action test, the selected and earlier checkpoints held 7 and 6,
+each with one stepping hold. The cases differed, so this is not strong
+evidence of a general action-pose improvement. Only five verified
+moving-pose demonstrations contained steps, and the correction gate was
+fully closed on 24% of moving-pose demonstration samples. The next priority
+is more diverse verified moving-pose corrections and a gate that can express
+them, while retaining kick and drop stepping behavior; avoid tuning on this
+now-consumed action test.
+[Moving-pose-weighted pilot](physical_actors/actors/humanoid/README.md#moving-pose-weighted-pilot-seed-44)
+
+A gate-floor experiment and 24 additional motor-generated training actions
+did not improve the overall validation tradeoff. The added cases yielded four
+verified stepping demonstrations, but their imitation checkpoints still lost
+holds with longer fitting. The best existing seed-44 checkpoint remains the
+comparison candidate. Next, collect more diverse *step-producing* corrections,
+including airborne starts, and address the instability of imitation before
+using a new untouched test panel for confirmation.
+[Expanded action and gate pilot](physical_actors/actors/humanoid/README.md#expanded-action-and-gate-pilot-seed-45)
+
+Previously generated frozen starts contain only the last foot-load sample;
+their replay observations do not reproduce the averaged, full-body contact
+history used by live handoffs. Treat earlier imitation and frozen-start
+comparisons as provisional. Newly generated panels save mean ground forces
+and per-body contact flags over the final control interval. Rebuild training
+and validation panels and revalidate the candidates before drawing conclusions.
+On 24 regenerated validation kicks, the seed-43 and seed-44 correction
+checkpoints achieved 2 and 3 strict holds respectively, neither with a
+scored step. Earlier foot-only snapshot replays reported 4 and 9 holds;
+the corrected results do not confirm those apparent gains. On 48 regenerated
+upright drops they held 16 and 17 cases, with seven stepping holds each,
+matching their earlier drop counts. These are validation panels, not a
+held-out test or a complete scenario assessment.
+The verified timing search now accepts airborne training starts, but the
+available airborne generator produces mild upright drops, not diverse
+tumbling poses. Generate and screen more realistic moving falls before
+claiming broader fall recovery. The legacy get-up and animation-reference
+pipelines still target the older rig and require an AMP retrofit for stages
+3 and 4.
+
+1. Train on kicked, moving-pose, stepping, and airborne starts, with no
+   quiet-standing reset pool. Measure quiet behavior as a diagnostic only.
+   The recovery training CLI defaults to this curriculum and requires a
+   compatible fall-containing bank and verified step bank. Use
+   `--include-quiet` only to reproduce the legacy mixed curriculum.
+   Evaluate the actual learned controller on training starts before selecting
+   checkpoints for separate validation kicks and falls.
+2. Improve the strongest recovery candidate. Reward
+   progress toward a sustained upright, slow, foot-supported hold.
+   Allow crouch, arm swing, and support changes. Emphasize pose and
+   stillness rewards near the hold and use small costs for slip, jitter,
+   and high loads. Evaluate recovery with zero, one, or several steps.
+   Use center of mass motion, foot support geometry, and centroidal
+   angular momentum as critic features and diagnostics as needed.
 
 **Advance when** the policy improves on paired held-out moderate starts
-against the standing baselines, demonstrates load-bearing steps where
-needed, and retains quiet standing. Then widen directions, motion,
+against the standing baselines and demonstrates load-bearing steps where
+needed. Then widen directions, motion,
 disturbance strengths, and takeover times while keeping earlier starts in
 the training mix and regression suite.
 
@@ -264,6 +381,14 @@ starts for each fallen posture and retains the earlier skills.
   clip or sequence where possible and reserve distinct trial seeds and
   perturbation directions, strengths, and timings. Select checkpoints on
   validation and reserve test trials for confirmation.
+- `python -m physical_actors.eval.frozen_recovery --panel PANEL --split val
+  --checkpoint MODEL --output REPORT` scores saved kick, action, or airborne
+  starts with the same hold, step and failure criteria. Reports identify
+  legacy foot-only starts. This frozen-state replay complements the live
+  passive-prefix evaluator; the latter verifies the full handoff trajectory.
+  Generate the separate mild-drop validation panel with `python -m
+  physical_actors.eval.handoff_actions --validation-falls --backend cpu
+  --output PANEL`. These upright drops are not a tumbling-fall benchmark.
 - Start with a quiet hold of one second with foot support, pelvis speed
   under 0.1 m/s, and torso tilt under 5 degrees throughout. Set the trial
   horizon and target per scenario in advance. Use 80% as the initial

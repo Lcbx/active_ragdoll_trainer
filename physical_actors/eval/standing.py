@@ -295,12 +295,16 @@ def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_p
     from rsl_rl.models import MLPModel
 
     from physical_actors.actors.cue_residual import CUE_RESIDUAL_ACTOR, CueResidualActor, cue_command_start
+    from physical_actors.actors.recovery_correction import (
+        RECOVERY_CORRECTION_ACTOR, RecoveryCorrectionActor, correction_contract,
+    )
     from physical_actors.actors.settling_residual import (
         SETTLING_RESIDUAL_ACTOR, SettlingResidualActor, residual_contract,
     )
 
     recorded = deepcopy(checkpoint.contract)
     settling = recorded.pop("settling_residual", None)
+    correction = recorded.pop("recovery_correction", None)
     identity = checkpoint.state["identity"]
     if any(identity["versions"][name] != versions[name] for name in ("genesis-world", "rsl-rl-lib")):
         raise ValueError("checkpoint Genesis or RSL-RL version differs from evaluation")
@@ -325,7 +329,7 @@ def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_p
     groups = identity["ppo"]["obs_groups"]
     actor_type = model_cfg.pop("class_name")
     if (groups["actor"] != expected_groups
-            or actor_type not in ("MLPModel", CUE_RESIDUAL_ACTOR, SETTLING_RESIDUAL_ACTOR)
+            or actor_type not in ("MLPModel", CUE_RESIDUAL_ACTOR, SETTLING_RESIDUAL_ACTOR, RECOVERY_CORRECTION_ACTOR)
             or model_cfg["distribution_cfg"]["class_name"] != "GaussianDistribution"
             or model_cfg.get("network_cfg") is not None):
         raise ValueError("expected the nominal standing MLP with proprioceptive actor observations")
@@ -335,6 +339,14 @@ def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_p
             raise ValueError("settling residual does not match the recorded AMP standing contract")
     elif settling is not None:
         raise ValueError("settling residual contract requires a settling residual actor")
+    if actor_type == RECOVERY_CORRECTION_ACTOR:
+        if (recorded["actor"] != AMP_RIG or expected_groups != ["actor", *ACTOR_OBSERVATION_GROUPS]
+                or env.cfg.forward_commands or "wide_leg_targets" in recorded
+                or correction != correction_contract(recorded | {"recovery_correction": correction})):
+            raise ValueError("recovery correction does not match the recorded AMP standing contract")
+        groups = groups | dict(actor=correction["base_groups"])
+    elif correction is not None:
+        raise ValueError("recovery correction contract requires a recovery correction actor")
     actor_class = MLPModel
     if actor_type == CUE_RESIDUAL_ACTOR:
         if not env.cfg.step_and_stop or model_cfg.get("command_start") != cue_command_start(recorded):
@@ -343,6 +355,8 @@ def standing_actor(env, checkpoint, versions, *, scenario_override, allow_fall_p
     policy = actor_class(env.get_observations(), groups, "actor", env.num_actions, **model_cfg)
     if actor_type == SETTLING_RESIDUAL_ACTOR:
         policy = SettlingResidualActor(policy, recorded)
+    elif actor_type == RECOVERY_CORRECTION_ACTOR:
+        policy = RecoveryCorrectionActor(policy, recorded | {"recovery_correction": correction})
     policy.load_state_dict(checkpoint.state["actor_state_dict"], strict=True)
     return policy.to(env.device).eval()
 

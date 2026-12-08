@@ -2,7 +2,9 @@ import numpy as np
 import pytest
 
 from physical_actors.eval.handoff import development_cases, frozen_state_error, load_bearing_steps, score_motion
-from physical_actors.eval.handoff_actions import action_batches, action_cases, amp_test_cases, mirrored
+from physical_actors.eval.handoff_actions import (
+    action_batches, action_cases, amp_test_cases, mirrored, training_kick_vectors, validation_cases,
+)
 from physical_actors.tasks.recovery import (
     STEP_TRAINING_PANEL, TRAIN_TICKS, VALIDATION_TICKS, step_training_cases, training_pools,
 )
@@ -114,6 +116,19 @@ def test_amp_confirmation_uses_independent_actions_and_takeover_times():
             assert left["target_offsets_rad"] == mirrored(right["target_offsets_rad"])
 
 
+def test_amp_touchdown_sweep_adds_training_headings_outside_validation():
+    def headings(kicks):
+        x, y, _ = np.asarray(list(kicks)).T
+        return set(np.rint(np.degrees(np.arctan2(x, y))))
+
+    sweep = list(training_kick_vectors(touchdown_sweep=True))
+    assert [len(batch) for batch in sweep] == [6] * 4
+    added = headings(kick for batch in sweep for kick in batch)
+    assert len(added) == 6
+    assert added.isdisjoint(headings(kick for batch in training_kick_vectors() for kick in batch))
+    assert added.isdisjoint(row["kick_heading_deg"] for row in validation_cases())
+
+
 @pytest.mark.parametrize("actual", (None, [np.nan, 0.5], [0.0], [0.001, 0.5]))
 def test_action_replay_rejects_a_missing_or_changed_takeover_state(actual):
     with pytest.raises(RuntimeError, match="takeover state"):
@@ -132,6 +147,18 @@ def test_recovery_training_excludes_validation_timing_and_airborne_family():
     }
     assert all(row["passive_steps"] != VALIDATION_TICKS and row["family"] != "air_to_ground"
                for rows in pools.values() for row in rows)
+
+
+def test_disturbed_training_requires_falls_and_excludes_quiet():
+    cases = [row | {"handoff_loaded_feet": 2} for batch in development_cases() for row in batch]
+    for row in cases:
+        if row["family"] == "action_pose" and row["passive_steps"] == 8 and row["frame"] == 20:
+            row["handoff_loaded_feet"] = 1
+    pools = training_pools(cases, disturbed_only=True)
+    assert set(pools) == {"kick", "action_pose", "single_support", "fall"}
+    assert all(row["passive_steps"] in TRAIN_TICKS for rows in pools.values() for row in rows)
+    with pytest.raises(ValueError, match="every recovery reset pool"):
+        training_pools([row for row in cases if row["family"] != "air_to_ground"], disturbed_only=True)
 
 
 def test_recovery_step_bank_requires_training_only_verified_saves():

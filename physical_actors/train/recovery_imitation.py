@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from physical_actors.checkpoints import encode_contract, file_sha256, load_checkpoint, save_state
+from physical_actors.envs.handoff import handoff_contacts
 from physical_actors.eval.handoff import score_motion
 from physical_actors.eval.handoff_witness import interpolated_corrections, phase_targets, target_limits, witness
 from physical_actors.eval.standing import standing_actor, standing_session, standing_trial
@@ -41,16 +42,14 @@ def restore(env, rows, trials):
     env.scene.reset()
     env.reset_all(yaw=env.neutral.new_tensor([yaw for _, yaw in trials]))
     ids = torch.arange(len(rows), device=env.device)
-    qpos, velocity, foot_loads = (env.neutral.new_tensor([row[key] for row in rows]) for key in
-                                 ("handoff_qpos", "handoff_dof_velocity", "handoff_foot_load_bw"))
+    qpos, velocity = (env.neutral.new_tensor([row[key] for row in rows]) for key in
+                      ("handoff_qpos", "handoff_dof_velocity"))
     env.robot.set_qpos(qpos, envs_idx=ids, zero_velocity=True)
     env.robot.set_dofs_velocity(velocity, envs_idx=ids)
     enable_motors(env, ids)
     torch.testing.assert_close(env.robot.get_qpos()[:len(rows)], qpos, rtol=0, atol=1e-6)
     torch.testing.assert_close(env.robot.get_dofs_velocity()[:len(rows)], velocity, rtol=0, atol=1e-6)
-    forces = qpos.new_zeros((env.num_envs, env.n_links, 3))
-    forces[ids[:, None], env.feet, 2] = foot_loads * env.weight_n
-    return forces, forces[..., 2] > env.cfg.contact_threshold_n
+    return handoff_contacts(env, rows)
 
 
 def score_replay(env, motion, loads, speeds):

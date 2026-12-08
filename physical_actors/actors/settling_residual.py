@@ -25,9 +25,9 @@ def residual_contract(contract):
                 previous_action="executed_clipped_action")
 
 
-def observation_slice(contract, name):
+def observation_slice(contract, name, group="obs_actor"):
     offset = 0
-    for term, width, *_ in contract["obs_actor"]:
+    for term, width, *_ in contract[group]:
         if term == name:
             return slice(offset, offset + width)
         offset += width
@@ -55,19 +55,24 @@ def corrected_actions(base, delta, motors, gate):
 
 
 class SettlingResidualActor(nn.Module):
-    def __init__(self, base, contract):
+    def __init__(self, base, contract, *, gate=None, extra_groups=(), extra_width=0, hidden=64):
         super().__init__()
         self.base = base.requires_grad_(False)
-        self.gate = SettlingGate(contract)
+        self.gate = SettlingGate(contract) if gate is None else gate
         self.motors = motor_indices(contract)
-        self.head = nn.Sequential(nn.Linear(sum(term[1] for term in contract["obs_actor"]), 64),
-                                  nn.ELU(), nn.Linear(64, len(self.motors)), nn.Tanh())
+        self.extra_groups = extra_groups
+        width = sum(term[1] for term in contract["obs_actor"]) + extra_width
+        self.head = nn.Sequential(nn.Linear(width, hidden),
+                                  nn.ELU(), nn.Linear(hidden, len(self.motors)), nn.Tanh())
         with torch.no_grad():
             self.head[-2].weight.zero_()
             self.head[-2].bias.zero_()
 
     def delta(self, obs):
-        return MAX_ACTION_DELTA * self.head(self.base.get_latent(obs))
+        features = self.base.get_latent(obs)
+        if self.extra_groups:
+            features = torch.cat((features, *(obs[group] for group in self.extra_groups)), dim=-1)
+        return MAX_ACTION_DELTA * self.head(features)
 
     def forward(self, obs):
         base = self.base(obs).clamp(-1, 1)

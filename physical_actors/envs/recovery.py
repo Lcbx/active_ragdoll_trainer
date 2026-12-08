@@ -5,9 +5,10 @@ from math import ceil, cos, radians
 import torch
 
 from physical_actors.envs.fall import enable_motors
+from physical_actors.envs.handoff import handoff_contacts
 from physical_actors.envs.standing import StandingEnv
 from physical_actors.tasks.recovery import (
-    FAILURE_LIMITS, MOTOR_DEVELOPMENT_PANEL, QUIET_UP, RESET_WEIGHTS, REWARD_WEIGHTS, STEP_RESET_WEIGHTS, SUPPORT_BW,
+    DISTURBED_RESET_WEIGHTS, FAILURE_LIMITS, MOTOR_DEVELOPMENT_PANEL, QUIET_UP, RESET_WEIGHTS, REWARD_WEIGHTS, STEP_RESET_WEIGHTS, SUPPORT_BW,
     phase_training_cases, recovery_terms, step_training_cases, training_pools,
 )
 from physical_actors.tasks.standing import RECOVERY_SPEED_MPS, RECOVERY_WINDOW_S
@@ -15,7 +16,7 @@ from physical_actors.tasks.standing import RECOVERY_SPEED_MPS, RECOVERY_WINDOW_S
 
 class RecoveryEnv(StandingEnv):
     def __init__(self, cfg, report, seed, *, recovery_observations=False, limb_observations=False,
-                 wide_leg_targets=False, step_bank=None, phase_bank=None):
+                 wide_leg_targets=False, step_bank=None, phase_bank=None, disturbed_only=False):
         if any((cfg.perturbed_starts, cfg.domain_randomization, cfg.observation_noise, cfg.forward_commands,
                 cfg.push_schedule, cfg.sustained_settling)):
             raise ValueError("recovery requires the nominal standing policy contract")
@@ -28,7 +29,9 @@ class RecoveryEnv(StandingEnv):
                 or report["feet"] != [self.links.names[i] for i in self.feet]
                 or report["physics_dt_s"] != cfg.physics_dt or self.contract["solver_substeps"] != 1):
             raise ValueError("development report does not match the recovery rig or physics")
-        pools = training_pools(report["cases"])
+        if disturbed_only and step_bank is None:
+            raise ValueError("disturbed-only training requires a verified step bank")
+        pools = training_pools(report["cases"], disturbed_only=disturbed_only)
         self.reset_mix = RESET_WEIGHTS
         if step_bank is not None:
             if (not wide_leg_targets or step_bank.get("wide_bounds_rad") != self.wide_leg_limits.tolist()
@@ -40,7 +43,7 @@ class RecoveryEnv(StandingEnv):
                     or step_bank.get("failure_limits") != FAILURE_LIMITS):
                 raise ValueError("step bank does not match the recovery rig, physics, or wider leg targets")
             pools["step"] = step_training_cases(step_bank)
-            self.reset_mix = STEP_RESET_WEIGHTS
+            self.reset_mix = DISTURBED_RESET_WEIGHTS if disturbed_only else STEP_RESET_WEIGHTS
         if phase_bank is not None:
             identity = ("rig_sha256", "joints", "feet", "physics_dt_s", "control_dt_s", "solver_substeps",
                         "floor_friction", "episode_seconds", "failure_limits", "wide_bounds_rad")
@@ -48,8 +51,8 @@ class RecoveryEnv(StandingEnv):
                 raise ValueError("phase bank does not match the step bank rig, physics, or wider leg targets")
             phases = phase_training_cases(phase_bank, pools["step"])
             pools.update(phases)
-            share = STEP_RESET_WEIGHTS["step"] / 2
-            self.reset_mix = STEP_RESET_WEIGHTS | {"step": share}
+            share = self.reset_mix["step"] / 2
+            self.reset_mix = self.reset_mix | {"step": share}
             self.reset_mix.update({phase: share / len(phases) for phase in phases})
         self.reset_counts = {name: len(rows) for name, rows in pools.items()}
         rows = [row for group in pools.values() for row in group]
@@ -58,6 +61,7 @@ class RecoveryEnv(StandingEnv):
         self.reset_poses = self.neutral.new_tensor([row["handoff_qpos"] for row in rows])
         self.reset_velocity = self.neutral.new_tensor([row["handoff_dof_velocity"] for row in rows])
         self.reset_foot_loads = self.neutral.new_tensor([row["handoff_foot_load_bw"] for row in rows]) * self.weight_n
+        self.reset_forces, self.reset_contacts = handoff_contacts(self, rows, size=len(rows))
         if (self.reset_poses.shape[1:] != self.reset_qpos.shape
                 or self.reset_velocity.shape[1:] != self.robot.get_dofs_velocity().shape[1:]
                 or self.reset_foot_loads.shape[1:] != (len(self.feet),)
@@ -85,9 +89,8 @@ class RecoveryEnv(StandingEnv):
         self.episode_length_buf[ids] = 0
         self.hold_ticks[ids] = 0
         self.previous_action[ids] = 0
-        forces[ids] = 0
-        forces[ids[:, None], self.feet, 2] = self.reset_foot_loads[rows]
-        contact[ids] = forces[ids, :, 2] > self.cfg.contact_threshold_n
+        forces[ids] = self.reset_forces[rows]
+        contact[ids] = self.reset_contacts[rows]
 
     def step(self, actions):
         invalid = ~actions.isfinite().all(dim=1)

@@ -4,6 +4,11 @@ PENDING, SURVIVED, FELL, SIMULATION_FAULT, INVALID_ACTION = range(5)
 OUTCOME_NAMES = ("active", "survived", "fell", "simulation_fault", "invalid_action")
 
 
+def usable(score):
+    """Whether a recovery held on its feet without crossing a training failure limit."""
+    return score["outcome"] == "foot_only_recovery" and not score["crossed_training_failure_limit"]
+
+
 def outcome_codes(fault, invalid, survived):
     import torch
 

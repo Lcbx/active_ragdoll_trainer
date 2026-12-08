@@ -13,6 +13,12 @@ from physical_actors.view import scenarios as playback
 from physical_actors.view.scene import ScenePlayer, _launch_inputs
 
 
+def test_report_task_recognizes_paired_handoff_reports():
+    assert playback.report_task({"cases": [], "post_handoff_seconds": 7, "checkpoints": {}}) == "handoff"
+    assert playback.report_task({"cases": [], "post_handoff_seconds": 7}) == "fall"
+    assert playback._fall_leg_gain("soft-legs", None, {"soft_leg_gain": 0.25}) == 0.25
+
+
 @pytest.mark.parametrize(("argv", "task"), [
     (["--task", "push", "--scenario", "off-balance", "--direction", "back"], "push"),
     (["--task", "locomotion", "--scenario", "zero-command"], "locomotion"),
@@ -102,6 +108,32 @@ def test_fall_report_uses_embedded_poses_and_labels_selected_gain(monkeypatch, t
     args.reference = missing
     with pytest.raises(FileNotFoundError):
         playback.play_fall(args, report, None, None)
+
+
+def test_handoff_viewer_replays_action_prefix(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from physical_actors import checkpoints
+    from physical_actors.eval.handoff_actions import prefix
+
+    pose = [0, 0, 0.8, 1, 0, 0, 0, 0]
+    case = dict(family="reach", drive_steps=20, target_offsets_rad={}, passive_steps=2,
+                reset_qpos=pose, kick_world_delta_v_mps=[0, 0, 0])
+    report = dict(checkpoints={"policy": {"path": "model.pt"}}, rig_sha256="rig", physics_dt_s=1 / 120,
+                  post_handoff_seconds=6, settle_steps=12, ramp_steps=40, cases=[case])
+    args = SimpleNamespace(task="handoff", reference=None, controller="policy", leg_gain=None, checkpoint=None,
+                           frame=None, direction=None, strength=None, passive_steps=None, pilot_split=None,
+                           episode_seconds=None, index=None, backend="cpu")
+    env = SimpleNamespace(cfg=SimpleNamespace(forward_commands=False, physics_dt=1 / 120),
+                          contract={"solver_substeps": 1, "mjcf_sha256": "rig"},
+                          neutral=torch.zeros(1), reset_qpos=torch.zeros(8), dt=1 / 60,
+                          low=torch.tensor([-1.0]), high=torch.tensor([1.0]))
+    monkeypatch.setattr(checkpoints, "load_checkpoint", lambda _: SimpleNamespace(contract={}))
+    monkeypatch.setattr(playback, "standing_session", lambda *_args, **_kwargs: nullcontext((env, None, "model")))
+    monkeypatch.setattr(playback.fall, "reset_fall", lambda *_args: None)
+    prepared = []
+    monkeypatch.setattr(playback.fall, "fall_steps", lambda *_args, **kwargs: prepared.append(kwargs["prepare_passive"]) or iter(()))
+    playback.play_fall(args, report, None, lambda *_args: None)
+    assert prepared[0].func is prefix and prepared[0].keywords["cases"] == [case]
 
 
 def test_locomotion_viewer_accepts_standing_baseline(monkeypatch):

@@ -33,6 +33,47 @@ below measures quiet holds and motor-driven recovery.
 AMP always uses directional PD offsets. The legacy `--directional-action-scale`
 flag has no effect on its checkpoint contract.
 
+### Recovery-only curriculum (seed 43)
+
+The `--disturbed-only` recovery option removes quiet resets and requires a
+verified step bank and a training bank generated with `--include-falls`.
+Its reset weights are 25% kicks, 15% moving poses, 10% single support,
+20% airborne starts, and 30% verified steps. With a phase bank, half of
+the step share uses verified swing, touchdown, and load-transfer states.
+Airborne starts are upright actors lifted 8 or 16 cm with a small horizontal
+velocity. They do not represent tumbling, bracing, or settled falls. The
+reward still requires a sustained, upright, foot-supported hold and ends
+episodes at the existing fall limits.
+
+```powershell
+python -m physical_actors.eval.handoff_actions --training --include-falls --backend cpu --output build/amp-disturbed-bank-43.json
+python -m physical_actors.train.recovery --backend gpu --seed 43 --envs 2048 --iterations 300 --warm-start build/amp-quiet-ppo-8144/model_100.pt --development build/amp-disturbed-bank-43.json --step-bank build/amp-step-ppo-8144/step-report.json --phase-bank build/amp-phase-pilot/phases.json --wide-leg-targets --recovery-observations --limb-observations --disturbed-only --output build/amp-disturbed-ppo-43
+```
+
+On 24 training handoffs, update 50 achieved 4 holds including 2 steps,
+and on 24 training drops it achieved 7 holds. Update 100 and update 200
+made more detected steps but achieved no holds on either training set.
+For a separate 24-kick validation panel and 48 airborne validation starts
+(new directions, timings, heights, and speeds), update 50 held 2 kicks
+and 15 drops; its warm start held 2 kicks and 4 drops. The drop panel
+contains repeated combinations, not 48 independent perturbation types.
+
+A separate correction-head imitation fit sampled no quiet labels and used
+verified recovery demonstrations, without airborne examples. Its 80-epoch
+checkpoint `build/amp-disturbed-imitation-43/model_80.pt` achieved 4
+holds on validation kicks (3 with load-bearing steps) and 16 on validation
+drops (7 with steps). The wider-target PPO warm start achieved 2 and 4,
+respectively; the correction head's exact frozen parent achieved 4 kick
+holds (none with steps) and 6 drop holds (1 with a step). The correction
+head therefore improved stepping and drop holds, while matching its parent
+on total kick holds. Both experiments used a single seed. These validation results
+are promising but do not establish hard-fall protection or settled get-up.
+On the separate 24-case motor-action test panel, both the selected correction
+and its parent achieved 6 foot-only recoveries, including one with a step.
+The correction ended in a settled landing on 13 cases versus 6 for its parent;
+this is an important regression on these previously unseen action poses.
+The paired report is `build/amp-disturbed-imitation-43/action-test.json`.
+
 ```powershell
 python -m physical_actors.actors.humanoid.smoke --backend cpu
 python -m physical_actors.train.standing build/amp-standing --backend gpu --envs 4096 --iterations 150 --seed 0
@@ -275,6 +316,477 @@ python -m physical_actors.train.recovery_residual --bank build/amp-recovery-bank
 python -m physical_actors.eval.handoff --backend cpu --checkpoint build/amp-quiet-ppo-8144/model_100.pt --comparison build/amp-live-touchdown-new/model.pt --validation-panel build/amp-phase-pilot/validation.json --balance-diagnostics --output build/amp-live-touchdown-new/kick.json
 python -m physical_actors.eval.standing --backend cpu --checkpoint build/amp-live-touchdown-new/model.pt --scenario nominal --split val --episodes 64 --output build/amp-live-touchdown-new/quiet.json
 ```
+
+### AMP support-transition gate
+
+The CPU diagnostic replays the frozen narrow-target AMP standing actor.
+At 120 Hz, a foot must clear the floor by more than 5 mm for at least
+1/12 s while the opposite foot carries at least 0.1 body weight.
+The swinging foot must relocate at least 0.12 m from liftoff or
+takeover to first touchdown. The gate can enable on the next 60 Hz
+control boundary if the trial has avoided non-foot contact and
+training failure. The later sustained-load check labels events
+in the report.
+
+On the 48 original training kicks, the gate triggered on 13 trials.
+It detected all 19 eligible load-bearing touchdowns across those
+trials within one physics tick, with four additional triggers that
+did not sustain load. On 64 training-only nominal starts at distinct
+yaws, it stayed inactive throughout all ten seconds. These results
+screen the trigger on frozen actor trajectories.
+
+The oblique sweep used six new training headings (±60°, ±120°, and
+±135° from forward), four speeds from 0.25 to 0.55 m/s, and the same
+2- and 8-tick takeovers. The gate detected all 54 eligible load-bearing
+touchdowns and triggered 13 other times across the 48 kicks. The
+bounded motor search found nine strict CPU saves across −135°, −120°,
+and +120°. The first gate trigger matched the searched control
+boundary on all nine saves and on the five saves from the original
+bank.
+
+The CPU live replay started from the original handoffs and enabled
+each selected trial's motor knots for 0.6 s at the first gate trigger,
+with the same speed and contact weighting used in search. All 14
+selected trials stepped and held without any state restore at
+touchdown. The frozen actor held on none of those continuations.
+The knots are specific to their training trials. The gate and live replay
+reports are `build/amp-support-gate.json`,
+`build/amp-touchdown-sweep-gate.json`, and
+`build/amp-support-gate-live-witness.json`.
+
+```powershell
+python -m physical_actors.eval.recovery_gate --bank build/amp-recovery-bank-19976.json --parent build/amp-quiet-ppo-8144/model_100.pt --output build/amp-support-gate.json
+python -m physical_actors.eval.handoff_actions --training --touchdown-sweep --output build/amp-touchdown-sweep-bank.json
+python -m physical_actors.train.recovery_residual --bank build/amp-touchdown-sweep-bank.json --parent build/amp-quiet-ppo-8144/model_100.pt --output build/amp-touchdown-sweep-search --epochs 0
+```
+
+### AMP correction timing from complete handoffs
+
+The paired diagnostic uses 12 training kicks across six headings at
+0.28 and 0.48 m/s, and 12 moving starts across turn, reach, and
+single-support transitions. The moving starts span both mirror sides
+and 28- and 36-tick drive prefixes. The panel includes both training
+takeover timings for each family.
+
+Both searches use the frozen narrow-target AMP standing actor, seed
+68722, eight rounds of 24 candidates per start on GPU, and five CPU
+finalists. The correction adds six interpolated knots over 0.6 s to
+the same leg and chest actions, bounded by 0.45 in normalized action
+units and the original target limits. The correction weight is one
+throughout its window, which starts at takeover or at the first
+eligible touchdown within four seconds. Each replay starts from the original
+handoff and runs seven seconds with the executed action fed back to the
+actor. A strict hold requires a quiet final second on foot support
+without non-foot contact or a crossed training failure limit.
+
+| Controller | Kick holds (12 starts) | Moving-pose holds (12 starts) | Total holds | Holds with a load-bearing step |
+| --- | ---: | ---: | ---: | ---: |
+| Frozen standing | 2 | 1 | 3 | 1 |
+| Correction at takeover | 12 | 12 | 24 | 8 |
+| Correction at touchdown | 5 | 6 | 11 | 6 |
+
+Of the 13 starts recovered only by the takeover search, three never
+made a supported swing with the frozen policy and eight swung without
+a qualifying relocation at touchdown. The remaining two transferred
+load after touchdown but still failed to hold with delayed corrections.
+On two additional moving starts the standing actor reached touchdown
+without sustained load, and the touchdown search recovered both.
+All five CPU finalists per case agreed with the frozen actor on the
+trigger boundary or lack of a trigger.
+
+The report stores the training starts, selected motor knots, and CPU
+scores in `build/amp-recovery-timing.json`. These per-start searches
+establish that earlier corrections are feasible at the current motor
+limits. Use complete handoffs to train the next shared policy and keep
+quiet holds with and without steps as examples. Validation kicks and
+the reserved action panel were outside this diagnostic.
+
+```powershell
+python -m physical_actors.eval.recovery_timing --bank build/amp-recovery-bank-19976.json --parent build/amp-quiet-ppo-8144/model_100.pt --output build/amp-recovery-timing.json --case-id 6 32 8 34 10 36 43 19 45 21 47 23 50 51 58 59 54 55 68 69 64 65 72 73
+```
+
+### AMP full-handoff imitation pilot
+
+The frozen narrow-target AMP actor gained recovery and limb observations.
+The 144-input warm start retains the original normalizer for the existing
+98 inputs and initializes the added first-layer columns to zero. The new
+inputs supply per-link ground contacts, upward foot loads, pelvis and
+chest clearance, ground-up in the chest frame, and yaw-aligned foot and
+distal forearm positions and velocities. The position target decoder
+and motor limits are unchanged.
+
+The trainer replays each saved takeover correction from the original
+handoff on CPU and checks its hold and stepping feet. It records
+the executed normalized action and feeds that action back as the next
+observation's previous action. All 24 demonstrations replayed, including
+three kicks and five moving poses with a load-bearing step. The first
+0.6 seconds supply separate pools for those two stepping groups and the
+16 recoveries without a qualifying step. Each gets one eighth of each
+minibatch. The remaining samples are one eighth from post-correction
+settling and one half from 24 training-only quiet starts. Each fit starts
+from the same weights with frozen observation statistics, seed 43, and
+Adam learning rate 0.00001. An epoch uses 32 minibatches of 256 examples.
+
+The expanded warm start matched the frozen standing actor's outcome and
+step count on each of the 24 validation kicks and its quiet-hold status on
+each of the 64 nominal starts. Training handoffs ran for seven seconds,
+validation kicks for four, and nominal starts for ten, all on CPU. The
+reserved action test was left for a candidate that passes validation.
+
+| Actor | Training handoff holds / 24 | Training step-and-holds / 24 | Validation kicks with steps / 24 | Validation foot-only holds / 24 | Validation step-and-holds / 24 | Nominal validation holds / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Expanded warm start | 3 | 1 | 8 | 2 | 0 | 49 |
+| 1 epoch | 12 | 3 | 9 | 6 | 0 | 20 |
+| 5 epochs | 6 | 2 | 7 | 5 | 0 | 18 |
+| 20 epochs | 7 | 2 | 9 | 6 | 0 | 39 |
+| 40 epochs | 7 | 4 | 8 | 6 | 0 | 34 |
+
+The 20-epoch fit retained the most nominal holds among the fitted
+checkpoints. It held on both kicks recovered by the frozen actor and
+four additional kicks without a qualifying step. It stepped on nine
+other validation kicks. Four of those ended in a settled
+landing and five timed out. Longer fitting reduced action error on the
+demonstrated stepping states, while autonomous training holds peaked at
+one epoch. Keep the standing checkpoint as the default. Use motor search
+on learner-visited training states around unsuccessful support transfers
+and unsettled landings before another refit.
+
+The checkpoints, training report, and paired validation reports are in
+`build/amp-takeover-imitation-43/`.
+
+```powershell
+python -m physical_actors.train.recovery_takeover --timing-report build/amp-recovery-timing.json --bank build/amp-recovery-bank-19976.json --parent build/amp-quiet-ppo-8144/model_100.pt --output build/amp-takeover-imitation-43
+```
+
+### AMP imitation on learner states
+
+The 20-epoch takeover actor missed a strict hold on 17 of the 24
+training handoffs. The relabel pilot checked an early control boundary
+on each failure and the first relocated touchdown on nine failures.
+It limited branches to the first 1.5 seconds, before non-foot contact
+or a recovery failure limit. Early branches were placed up to 0.1 seconds
+before the first supported swing was detected, with a 0.1-second fallback
+when no swing was detected.
+
+The search used eight rounds of 24 candidates per branch. It applied
+six interpolated correction knots over 0.6 seconds to the same 16
+normalized motor actions, with a maximum per-action delta of 0.45.
+Finalists replayed on CPU from the original handoff. The learner drove
+the actor before and after the correction. At the label boundary,
+the pilot checked pose, velocity, previous executed action, mean
+contact forces, and contact flags against the uncorrected CPU replay.
+All 17 early branches and eight of nine touchdown branches produced
+a step-and-hold, yielding 900 corrected control labels.
+
+The refits started from the 20-epoch learner and used the same
+normalization, optimizer, seed, and minibatch budget as the takeover
+pilot. Learner corrections made up a quarter of each minibatch.
+Half came from the original quiet trajectories. The four original
+handoff and settling pools shared the remaining quarter equally.
+
+| Actor | Training handoff holds / 24 | Training step-and-holds / 24 | Validation foot-only holds / 24 | Validation step-and-holds / 24 | Nominal validation holds / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frozen standing | 3 | 1 | 2 | 0 | 49 |
+| Learner before refit | 7 | 2 | 6 | 0 | 39 |
+| 1 refit epoch | 12 | 5 | 7 | 2 | 30 |
+| 5 refit epochs | 13 | 7 | 4 | 1 | 33 |
+| 20 refit epochs | 12 | 9 | 5 | 1 | 36 |
+
+The one-epoch refit held after a qualifying step at the −105° and 75°
+validation kick headings. All three refits lost quiet holds compared
+with their starting checkpoint, even with half the minibatch drawn
+from quiet standing. Keep the frozen standing actor as the default
+and leave the reserved action test for a candidate that meets both
+validation criteria.
+
+The checkpoints, search report, and evaluation reports are in
+`build/amp-learner-relabel-43/`.
+
+```powershell
+python -m physical_actors.train.recovery_relabel --timing-report build/amp-recovery-timing.json --bank build/amp-recovery-bank-19976.json --parent build/amp-quiet-ppo-8144/model_100.pt --learner build/amp-takeover-imitation-43/model_20.pt --output build/amp-learner-relabel-43
+```
+
+### AMP bounded recovery correction
+
+The original standing MLP and its observation normalizer stay frozen.
+A correction head with 128 hidden units reads the normalized standing
+observations plus the recovery and limb groups. Its final layer starts at zero.
+It can change the 16 leg and chest actions by at most 0.45 in normalized
+action units. The final actions still use the standing target decoder
+and feed back their executed values.
+
+The head's output is weighted by the largest of three ramps based on
+pelvis speed, tilt rate, and tilt. The speed ramp starts at 0.10 m/s
+without measured foot load and 0.16 m/s when a foot carries at least
+0.1 body weights. Tilt rate starts contributing at 0.65 rad/s and tilt
+at 7 degrees. The gate can activate before the swing, including when
+both feet are unloaded. It returns to zero as the actor slows and
+straightens.
+
+The trainer replays the 24 verified takeover corrections and the 25
+selected learner branches on CPU, checks the holds and stepping feet,
+and collects the same six pools as the learner-state imitation pilot.
+Each fit begins with a zero correction and uses 32 minibatches of 256
+examples per epoch, Adam at 0.0003, and seed 43. The report records both
+the fitted action error and the error floor imposed by the action bounds
+and gate on each demonstration pool.
+
+| Fit | Training holds / 24 | Training step-and-holds / 24 | Validation kicks with steps / 24 | Validation foot-only holds / 24 | Validation step-and-holds / 24 | Nominal validation holds / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Zero correction | 3 | 1 | 8 | 2 | 0 | 49 |
+| 1 epoch | 6 | 2 | 11 | 6 | 0 | 38 |
+| 5 epochs | 14 | 8 | 14 | 3 | 0 | 37 |
+| 20 epochs | 5 | 3 | 8 | 7 | 1 | 28 |
+
+The zero correction matched the frozen standing actor on all
+validation kick outcomes and step counts and all nominal hold outcomes.
+The 20-epoch correction's only validation step-and-hold was at a
+15-degree kick heading.
+All fits fell short of two headings and 48 nominal holds. The gate
+was zero for 24% of moving-pose step labels and 5% of kick step labels.
+On the 13 quiet training trajectories held by the frozen actor, the
+gate was active on 77% of ticks in the first half-second and 7% from
+seconds two through seven. The five-epoch correction's per-tick maximum
+action change averaged 0.044 over that first half-second.
+Keep the frozen standing checkpoint and calibrate the gate against
+nominal settling before refitting.
+
+The checkpoints and reports are in `build/amp-recovery-correction-pilot-43/`.
+
+```powershell
+python -m physical_actors.train.recovery_correction --timing-report build/amp-recovery-timing.json --bank build/amp-recovery-bank-19976.json --parent build/amp-quiet-ppo-8144/model_100.pt --learner build/amp-takeover-imitation-43/model_20.pt --relabel-run build/amp-learner-relabel-43 --output build/amp-recovery-correction-pilot-43
+```
+
+#### AMP support gate calibration
+
+The CPU replay reproduced all 24 takeover demonstrations and all eight
+load-bearing steps from the training report. The same batch replayed 24
+nominal training starts with the frozen actor, which held 13. The sweep
+compared 192 gate settings on those fixed trajectories. Each used the
+pelvis projected up to 0.30 seconds ahead by its horizontal velocity
+and measured its distance from the loaded sole or the segment between
+two loaded soles, with a circular or elliptical margin. The sweep
+also tested a horizontal speed fallback without support and the
+existing tilt and tilt-rate ramps.
+
+An early warning reached 0.25 gate weight between one control tick
+and 0.15 seconds before the first qualifying supported swing. The
+pilot screened for warning on all eight steps and for gate weights of
+0.25 or more on at most 20% of the first half-second among the 13 quiet
+holds.
+
+| Gate | Steps warned / 8 | Quiet ticks at or above 0.25, 0–0.5 s | Quiet ticks at or above 0.25, 0.5–2 s |
+| --- | ---: | ---: | ---: |
+| Speed, tilt rate and tilt | 8 | 54.9% | 52.8% |
+| Quietest setting that warned on all eight | 8 | 55.4% | 29.3% |
+| Best warning coverage within the quiet limit | 7 | 16.7% | 25.7% |
+
+Both support settings raised the minimum achievable action error on
+the recorded kick and moving-pose step prefixes. The quieter setting
+missed case 69. At takeover both feet carried load and the pelvis tilt
+was below one degree, while the verified correction used the full 0.45
+action delta on one or more motors. The recorded action shows what the
+teacher applied. Delay the correction in replay to establish how early
+it is needed, then check whether whole-body motion and angular momentum
+distinguish that window from quiet settling.
+
+The gates were scored offline on the same observations. This pilot
+produced no new checkpoint. The CPU traces, scripts, and full comparison
+are in `build/amp-support-gate-43/`. Validation and the reserved action
+panel were unused.
+
+#### AMP delayed corrections
+
+The 24 verified training handoffs were replayed on CPU for seven seconds
+with the frozen standing actor. Each run omitted the first 0 to 36 control
+ticks of its saved 36-tick correction, keeping the remaining correction
+at its original times. The 36-tick delay is the uncorrected actor. All
+24 zero-delay replays reproduced their saved holds and step events.
+
+| Omitted controls | Delay | Foot-only holds | Holds with a load-bearing step |
+| ---: | ---: | ---: | ---: |
+| 0 | 0 ms | 24 | 8 |
+| 1 | 16.7 ms | 16 | 5 |
+| 6 | 100 ms | 12 | 4 |
+| 18 | 300 ms | 7 | 2 |
+| 36 | 600 ms | 3 | 1 |
+
+Four of the eight original stepping cases retained a step with the same
+foot and a hold after omitting the first tick. Two retained a hold without
+that step and two lost the hold. Outcomes were nonmonotonic across the
+complete sweep. For example, case 69 retained its original stepping foot
+and a hold at delays 0 through 4, 6, 7 and 13 ticks. These results measure
+the saved corrections with their prefixes removed. They do not determine
+whether other corrections could recover from the delayed states.
+
+Case 69 was also run in a separate smaller batch. Its hold and step-count
+outcomes agreed at all 37 delays, while 13 scores differed in continuous
+values. Treat the observed windows as sensitive to simulation details.
+The scripts and individual outcomes are in `build/amp-delay-sweep-43/`.
+Validation and the reserved action panel were unused.
+
+#### AMP whole-body gate diagnostic
+
+The same CPU batch reproduced the 24 saved recoveries and replayed 24
+nominal training starts, of which 13 held. At each control tick it
+recorded the mass-weighted whole-body center of mass and velocity,
+loaded sole centers, and centroidal angular momentum. Momentum includes
+link orbital and rotational terms, using the link inertia tensors and
+inertial-frame orientations. It is expressed per unit body mass in world
+coordinates. The support measure uses the segment between loaded sole
+centers and an isotropic 0.08 m radius; it is zero when neither foot is
+loaded, and is not a full support polygon.
+
+For each of the eight original stepping cases, the first delay that lost
+the original-foot step and hold defined a screening window. Four windows
+contained only the first control sample. The delay outcomes are not
+monotonic, so these windows are a conservative diagnostic, not proven
+deadlines. Scalar thresholds and pairs of thresholds were fitted and
+scored on this same small training sample. The strongest pair combined
+horizontal COM speed and horizontal link spin. It activated at least
+once in all eight windows and on 20% of control ticks in the first half
+second of the 13 quiet holds. Its speed threshold was approximately
+0.480 m/s and was sensitive to rounding; this is an in-sample screen,
+not evidence of generalization.
+
+Applying that binary gate to the saved motor corrections during their
+0.6-second prefix retained seven of 24 strict holds and no stepping
+holds, compared with 24 holds and eight stepping holds without the gate.
+On the original stepping traces, it was active on 46.5% of prefix ticks.
+The 24 nominal trials used the frozen actor without any correction, and
+13 held; they do not measure the effect of this gate on quiet standing.
+The gate therefore failed the replay screen and was not used for a policy
+refit. Validation and the reserved action panel remain unused. Scripts and data are in
+`build/amp-com-gate-43/`.
+
+#### AMP correction continuity
+
+On the same 24 training handoffs and 24 nominal training starts, a CPU
+replay compared the whole-body trigger above with minimum activation times
+of 1, 6, 18 and 36 control ticks. Each trigger restarts the timer. The
+oracle applies the saved case-specific motor offsets only during their
+original 36-tick prefix; quiet oracle trials receive no correction. The
+learned experiment substitutes the binary timed gate for the existing gate
+of `amp-recovery-correction-pilot-43/model_5.pt` throughout the rollout.
+It uses the actual learned head on both handoff and quiet starts. The
+original learned gate is included as a paired baseline.
+
+| Gate | Oracle holds / stepping holds | Learned holds / stepping holds | Learned quiet holds |
+| --- | ---: | ---: | ---: |
+| Original (oracle always on) | 24 / 8 | 14 / 8 | 10 / 24 |
+| 1 tick | 7 / 0 | 1 / 1 | 2 / 24 |
+| 6 ticks | 8 / 6 | 13 / 3 | 5 / 24 |
+| 18 ticks | 14 / 9 | 10 / 2 | 12 / 24 |
+| 36 ticks | 16 / 9 | 4 / 2 | 2 / 24 |
+
+Longer activation can preserve saved stepping corrections, but these
+offsets are selected using case identity and are not an autonomous policy.
+It does not establish that the trained head can use the same gate. All
+24 quiet starts triggered at control tick 4 in these trials; the nominal
+starts used seed-dependent headings.
+The threshold was selected on this training panel, and the gate uses
+whole-body simulator quantities unavailable to the current actor input.
+These results do not measure held-out generalization. The next task is to
+diagnose the quiet-start trigger and seek a causal controller that preserves
+both stepping and quiet standing. No refit or held-out evaluation was run.
+Scripts and individual scores are in `build/amp-continuity-43/`.
+
+#### AMP scenario mix pilot
+
+This training-only imitation comparison used the same standing parent,
+24 CPU-verified handoffs, learner-branch examples, 24 quiet training starts,
+seed 43, initialization and optimizer settings as the bounded correction
+pilot. It varied the fraction of quiet examples in each supervised batch;
+the relative shares of the other five pools stayed fixed. The 50% run is
+the existing pilot. Each epoch count is a separate fit from the same initial
+weights. This does not alternate PPO episodes or provide scenario labels to
+the actor.
+
+| Quiet example share | Epochs | Training handoff holds / stepping holds | Training quiet holds |
+| --- | ---: | ---: | ---: |
+| 25% | 1 | 8 / 0 | 10 / 24 |
+| 25% | 5 | 7 / 2 | 13 / 24 |
+| 25% | 20 | 9 / 4 | 12 / 24 |
+| 50% | 1 | 6 / 2 | 12 / 24 |
+| 50% | 5 | 14 / 8 | 10 / 24 |
+| 50% | 20 | 5 / 3 | 2 / 24 |
+| 75% | 1 | 10 / 2 | 14 / 24 |
+| 75% | 5 | 11 / 5 | 7 / 24 |
+| 75% | 20 | 8 / 4 | 2 / 24 |
+
+For an additional quiet check, three candidates were chosen from these
+training results: 25% at epoch 20, 50% at epoch 5, and 75% at epoch 1.
+On 64 additional training-distribution headings (seeds 712024–712087),
+they held 19, 26, and 25 respectively; the frozen standing actor held 47.
+The seven-second CPU replay used the same strict hold criterion in each
+case. The extra headings were not in these fits, but the actor and candidates
+were selected using training results. The sample is not a validation set.
+
+Rebalancing examples did not fix the standing tradeoff, and more quiet
+examples did not consistently produce more quiet holds. The existing
+gate and closed-loop imitation error remain possible causes. A future PPO
+experiment can sample scenarios at episode reset, but this comparison does
+not establish what that would achieve. No validation or test panel was used.
+Scripts, checkpoints, and scores are in `build/amp-scenario-mix-43/`.
+
+#### AMP longer training screen
+
+The saved quiet traces explain the earlier gate's first trigger. At control
+tick 4, every quiet start exceeded the fitted horizontal link-spin threshold;
+none exceeded its COM-speed threshold. This was during the common initial
+settling transient. The original learned gate also reached full activation
+at tick 1: the observed torso tilt rate was approximately 1.87 rad/s, above
+its full-strength threshold of 1.65 rad/s. These observations do not prove
+the physical cause of the transient. Requiring at least 0.12 m/s COM speed
+alongside the spin signal retained only four of eight stepping onset windows
+and still activated on all quiet starts in the first half-second. This is an
+offline screen on the same small traces, not a closed-loop controller test.
+
+The scenario-mix imitation fits were repeated for 40, 80 and 160 epochs,
+each starting from the same initial weights and using the same seeds and
+training pools as the shorter runs. An epoch contains 32 batches of 256
+supervised examples; these are longer imitation fits, not PPO updates.
+
+| Quiet share | Epochs | Training handoff holds / stepping holds | Training quiet holds |
+| --- | ---: | ---: | ---: |
+| 25% | 40 / 80 / 160 | 9 / 5; 6 / 6; 9 / 5 | 6 / 24; 5 / 24; 5 / 24 |
+| 50% | 40 / 80 / 160 | 7 / 5; 3 / 3; 10 / 3 | 6 / 24; 3 / 24; 10 / 24 |
+| 75% | 40 / 80 / 160 | 7 / 3; 12 / 6; 7 / 7 | 4 / 24; 12 / 24; 4 / 24 |
+
+Selected long fits were then replayed on the 24 handoffs and 64 additional
+training-distribution quiet headings. The 25%/80, 50%/160, 75%/80, and
+75%/160 fits held 6, 11, 13, and 18 quiet starts, respectively; the frozen
+standing actor held 47. The 75%/80 fit held 12 handoffs, six with a step;
+75%/160 held seven handoffs, all with a step. Longer fitting did not restore
+quiet standing. Selection was based on the training screen, not validation.
+Scripts, checkpoints and scores are in `build/amp-long-mix-43/`.
+
+A separate PPO run repeated the phase pilot's per-episode mixture: quiet,
+kick, action-pose, single-support, verified pre-step, and verified phase
+resets. It used the same standing warm start, seed 43, 2,048 GPU
+environments and 24 steps per update for 300 updates, or 14,745,600
+transitions. This is three times the earlier phase pilot's update budget.
+The seven-second CPU screen used the same 24 verified training handoffs
+and 64 additional quiet headings for every checkpoint. No case-specific
+corrections were applied during these actor replays.
+
+| Checkpoint | Handoff holds / stepping holds | Quiet holds |
+| --- | ---: | ---: |
+| Narrow standing parent | 3 / 1 | 47 / 64 |
+| Expanded, wide-target warm start | 2 / 1 | 48 / 64 |
+| PPO update 0 | 4 / 0 | 51 / 64 |
+| PPO update 50 | 1 / 1 | 0 / 64 |
+| PPO updates 100, 150, 200, 250 and 299 | 0 / 0 each | 0 / 64 each |
+
+The previous 100-update phase pilot's final checkpoint also scored 0 / 0
+and 0 / 64 on this screen. These are training-distribution cases, not a
+held-out estimate; checkpoint numbering follows the trainer's zero-based
+iteration labels. The longer PPO run did not recover the lost quiet
+behavior or improve on the warm start in this screen. The default standing
+actor remains unchanged, and validation and the reserved test panel were
+not used. PPO files and log are in `build/amp-long-ppo-43/` and
+`build/amp-long-ppo-43.log`; paired replay scores are in
+`build/amp-long-mix-43/`.
 
 The histories below cover the provisional rig.
 
@@ -4171,6 +4683,7 @@ python -m physical_actors.view.scene --task locomotion --checkpoint build/p1a/se
 python -m physical_actors.view.scene --task step-stop --checkpoint build/p2-step/imitation-ppo/model_100.pt
 python -m physical_actors.view.scene --task fall --reference build/walking-reference/walking.npz --pilot-split leg-gain-confirm --checkpoint build/p4a/neutral-residual-seed-43/model_99.pt
 python -m physical_actors.view.scene --report build/p4a/leg-gain-confirm.json --controller soft-legs
+python -m physical_actors.view.scene --report build/amp-action-priority-44/action-test.json --index 0
 python -m physical_actors.view.scene --task get-up --scenario supine --bank build/p4b-settled-final
 python -m physical_actors.view.scene --task get-up --bank build/p4b-settled-final --clip-resets build/p4b-crouch-probe/wider-bank/resets.npz --index 100 --checkpoint build/p4b-crouch-probe/imitation-extended-v1/neutral/model.pt
 ```
@@ -4191,12 +4704,13 @@ physics.
 | Locomotion | Forward or zero command. Use `--speed` to change the forward target. Standing checkpoints replay as the no-command baseline on the same starts. |
 | Step-and-stop | Cue or zero cue. Use `--steps 2` for a two-step cue, or select a two-step checkpoint. `--start-stage` enables varied starts and `--pose-only` clears the initial root velocity. |
 | Fall | Select a Walking panel or set `--frame`, `--direction`, `--strength` and `--passive-steps`. Compare `policy`, `passive`, `neutral-pd`, `soft-legs` and `lateral-soft-legs`. |
+| Handoff | Open a paired moving-handoff report and select a case with `--index`. Action prefixes are regenerated before playback starts. Use `--checkpoint` to select a different local policy. |
 | Get-up | Settled prone, supine or lateral poses, the upright sanity control, or screened clip resets. Compare `policy`, `passive` and `neutral-pd`. |
 
 Launching from a report starts a new single-environment rollout on CPU by
 default. Standing reports select by `--seed` and replay observation noise from
 the original split seed and slot. Fall and get-up reports select by zero-based
-`--index`. Fall playback uses the report's embedded poses and kicks. Pass
+`--index`; handoff reports also select by `--index` and default to their primary policy. Fall playback uses the report's embedded poses and kicks. Pass
 `--reference` to check the reset poses against a Walking archive. For a soft-leg
 controller, specify `--leg-gain` if the report has no unique scale for that
 controller. The window shows the selected scale. Get-up playback verifies the
@@ -5614,3 +6128,75 @@ verified upright hold for future imitation data.
 ```powershell
 python -m physical_actors.eval.handoff_post_step --step-bank build/recovery/motor-step-training-v1.json --learner build/recovery/step-imitation-seed-43/model_0.pt --learner build/recovery/step-imitation-seed-43/model_1.pt --parent build/p1a/seed-0/model_149.pt --ppo build/recovery/p1a-step-bank-seed-43/model_99.pt --output build/recovery/post-step-diagnostic.json
 ```
+### Moving-pose-weighted pilot (seed 44)
+
+The recovery-only correction was refit from the same frozen parent and
+CPU-verified demonstrations, increasing the moving-pose step share from
+12.5% to 32%. The other sample shares were kick steps 8%, in-place 10%,
+settling 15%, learner corrections 35%, and quiet 0%. The 24 verified
+takeovers include five moving-pose stepping demonstrations. The gate is
+fully closed on 24.4% of their moving-pose sample ticks, so the bounded
+head cannot reproduce those labels at those ticks. Settling examples come
+from disturbed episodes, not quiet resets. Training used seed 44 and 32
+minibatches per epoch; checkpoints were screened at 5, 20, and 80 epochs.
+
+Seven-second CPU replays used a strict final foot-supported hold and
+distinct validation action targets, kick headings, and upright drops:
+
+| Checkpoint | Training actions | Validation actions | Validation kicks | Validation drops |
+| --- | --- | --- | --- | --- |
+| Standing parent | 2/24 (2 steps) | 3/24 (0) | 4/24 (0) | 6/48 (1) |
+| Earlier correction | 6/24 (5) | 3/24 (1) | 4/24 (3) | 16/48 (7) |
+| Seed 44, epoch 5 | 12/24 (5) | 11/24 (2) | 6/24 (1) | 13/48 (1) |
+| Seed 44, epoch 80 | 6/24 (4) | 6/24 (2) | 9/24 (4) | 17/48 (7) |
+
+Parentheses count holds with at least one measured load-bearing step.
+Epoch 80 was selected before the action test because it retained drop
+stepping and improved all three validation hold counts over the earlier
+correction. On 24 new motor-driven action poses, it achieved 7 foot-only
+recoveries (one with a step), versus 6 (one with a step) for the earlier
+correction. The pair both held two cases; the new checkpoint alone held
+five and the earlier one alone held four. This small, single-seed test
+does not establish generalization. The action test is now consumed; use
+new sequences for future confirmation. These upright drops are not hard
+falls and do not establish bracing or get-up ability.
+
+Artifacts: `build/amp-action-priority-44/model_80.pt`,
+`build/amp-action-priority-44/evaluation.json`, and
+`build/amp-action-priority-44/action-test.json`. The validation and test
+panels are `build/amp-action-validation-44.json` and
+`build/amp-action-test-44.json`. The local `build/` directory is ignored;
+retain these files separately if the checkpoint and reports are needed.
+
+### Expanded action and gate pilot (seed 45)
+
+We generated 24 additional training-only action handoffs using reduced motor
+target offsets and different drive durations. A three-round search, followed by
+CPU replay, verified 24 takeover holds, four with load-bearing steps. Adding
+these to the original 24 demonstrations raised the moving-pose step pool from
+180 to 324 time samples. Quiet examples had zero sampling weight. These were
+still pose-prefix demonstrations, not airborne-fall demonstrations.
+
+In a separate experiment the correction gate had a 0.35 minimum, recorded in
+the checkpoint contract; existing checkpoints retain their original gate.
+The minimum reduced the moving-pose label's theoretical action RMSE floor from
+0.108 to 0.063, but did not reliably improve behavior. Checkpoints were
+selected and compared on the existing validation panels, using the strict
+foot-only hold criterion (step counts in parentheses):
+
+| Checkpoint | Action poses / 24 | Kicks / 24 | Upright drops / 48 |
+| --- | ---: | ---: | ---: |
+| Seed 44, original gate, epoch 80 | 6 (2) | 9 (4) | 17 (7) |
+| Gate floor 0.35, epoch 5 | 11 (1) | 4 (0) | 14 (3) |
+| Gate floor 0.35, epoch 20 | 8 (5) | 4 (4) | 8 (5) |
+| Gate floor 0.35, epoch 80 | 0 (0) | 2 (1) | 7 (2) |
+| Additional examples, epoch 5 | 7 (3) | 6 (1) | 9 (1) |
+| Additional examples, epoch 20 | 6 (3) | 7 (1) | 2 (1) |
+| Additional examples, epoch 80 | 1 (1) | 5 (0) | 12 (5) |
+
+These are validation results from a single fit seed; neither change is a
+clear overall replacement for the existing candidate. The original seed-44
+checkpoint remains the comparison candidate. No new held-out test was used.
+The upright drops are not tumbling falls. The training scripts, banks,
+checkpoints and detailed reports are in gitignored `build/amp-gate-floor-45`,
+`build/amp-extra-action-45`, and `build/amp-extra-action-timing-45.json`.

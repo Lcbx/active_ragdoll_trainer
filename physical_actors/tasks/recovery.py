@@ -15,6 +15,7 @@ STEP_PHASES = ("swing", "touchdown", "load_transfer")
 MOTOR_DEVELOPMENT_PANEL = "motor_action_recovery_train_v1"
 RESET_WEIGHTS = {"quiet": 0.25, "kick": 0.30, "action_pose": 0.30, "single_support": 0.15}
 STEP_RESET_WEIGHTS = {"quiet": 0.25, "kick": 0.20, "action_pose": 0.20, "single_support": 0.10, "step": 0.25}
+DISTURBED_RESET_WEIGHTS = {"kick": 0.25, "action_pose": 0.15, "single_support": 0.10, "fall": 0.20, "step": 0.30}
 REWARD_WEIGHTS = {"upright_support": 0.6, "settling_progress": 0.6, "hold": 1.5, "pose": 0.15,
                   "slip": -0.08, "action_rate": -0.05, "heavy_body_load": -0.12, "failure": -5.0}
 FAILURE_LIMITS = {"pelvis_height_m": 0.32, "head_height_m": 0.35, "torso_tilt_deg": 80.0}
@@ -22,14 +23,18 @@ QUIET_UP = cos(radians(RECOVERY_TILT_DEG))
 ACTOR_OBSERVATION_GROUPS = {"recovery": "obs_recovery", "limbs": "obs_limbs"}
 
 
-def training_pools(cases):
-    pools = {name: [] for name in RESET_WEIGHTS}
+def training_pools(cases, *, disturbed_only=False):
+    pools = {name: [] for name in (DISTURBED_RESET_WEIGHTS if disturbed_only else RESET_WEIGHTS) if name != "step"}
     for row in cases:
         family = row["family"]
-        if row["passive_steps"] not in TRAIN_TICKS or family == "air_to_ground":
+        if row["passive_steps"] not in TRAIN_TICKS:
             continue
         if family == "quiet":
-            pools["quiet"].append(row)
+            if not disturbed_only:
+                pools["quiet"].append(row)
+        elif family == "air_to_ground":
+            if disturbed_only:
+                pools["fall"].append(row)
         elif family == "off_balance":
             pools["kick"].append(row)
         elif family == "action_pose":

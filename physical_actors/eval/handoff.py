@@ -212,12 +212,18 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
             original_lower = env._position_targets(-unit, wide_leg_targets=False)
             original_upper = env._position_targets(unit, wide_leg_targets=False)
             balance = None
+            handoff_forces = poses.new_zeros((count, env.n_links, 3))
+            handoff_contacts = torch.zeros((count, env.n_links), dtype=torch.bool, device=env.device)
+            handoff_samples = min(passive_steps, env.cfg.decimation)
             if balance_diagnostics:
                 from physical_actors.eval.foot_contacts import BalanceTrace
 
                 balance = BalanceTrace(env)
 
             def observe(tick, sample, torso, motor_force):
+                if passive_steps - handoff_samples <= tick < passive_steps:
+                    handoff_forces.add_(sample[:count])
+                    handoff_contacts.logical_or_(sample[:count, :, 2] > env.cfg.contact_threshold_n)
                 centers, lowest = env.foot_geometry()
                 positions[tick], clearance[tick] = centers[..., :2], lowest
                 loads_bw[tick] = sample[:, env.feet, 2].clamp_min(0) / env.weight_n
@@ -254,10 +260,27 @@ def evaluate(checkpoint, comparison, reference, *, backend, seconds, action_pane
                     case["max_frozen_qpos_error"] = frozen_state_error(case["handoff_qpos"], qpos[i], 1e-5)
                     case["max_frozen_dof_velocity_error"] = frozen_state_error(
                         case["handoff_dof_velocity"], qvel[i], 1e-5)
+                    has_force = "handoff_mean_ground_forces_n" in case
+                    has_contact = "handoff_body_contacts" in case
+                    if has_force != has_contact:
+                        raise ValueError("frozen handoff requires both forces and contact flags")
+                    if has_force:
+                        expected = np.asarray(case["handoff_mean_ground_forces_n"], dtype=float)
+                        actual = (handoff_forces[i] / handoff_samples).cpu().numpy()
+                        if expected.shape != actual.shape or not np.isfinite(expected).all():
+                            raise ValueError("invalid frozen handoff forces")
+                        if not np.allclose(expected, actual, rtol=1e-4, atol=1e-3):
+                            raise RuntimeError("replayed handoff ground forces differ from the frozen panel")
+                        if case["handoff_body_contacts"] != handoff_contacts[i].tolist():
+                            raise RuntimeError("replayed handoff contacts differ from the frozen panel")
                 support = (int((handoff_load >= SUPPORT_BW).sum()) if np.isfinite(handoff_load).all()
                            else None)
                 case.update(reset_qpos=poses[i].tolist(), handoff_qpos=qpos[i], handoff_dof_velocity=qvel[i],
                             handoff_foot_load_bw=handoff_load.tolist() if support is not None else None,
+                            handoff_mean_ground_forces_n=((handoff_forces[i] / handoff_samples).tolist()
+                                                          if handoff_forces[i].isfinite().all() else None),
+                            handoff_body_contacts=(handoff_contacts[i].tolist()
+                                                   if handoff_forces[i].isfinite().all() else None),
                             handoff_loaded_feet=support,
                             max_paired_qpos_error=error[i][0], max_paired_dof_velocity_error=error[i][1],
                             controllers={})

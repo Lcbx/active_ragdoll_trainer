@@ -38,3 +38,13 @@ def test_slip_proxy_measures_same_sole_corner_on_consecutive_samples():
     assert report["foot_l"]["near_floor_intervals"] == [0]
     assert report["foot_l"]["median_slip_proxy_mps"] == pytest.approx(0.9)
     assert report["foot_r"]["median_slip_proxy_mps"] is None
+
+
+def test_walking_output_does_not_replace_existing_artifacts(tmp_path):
+    from physical_actors.refs.humanoid import validate_walking
+
+    existing = tmp_path / "walking.npz"
+    existing.write_bytes(b"existing reference")
+    with pytest.raises(FileExistsError):
+        validate_walking(tmp_path)
+    assert existing.read_bytes() == b"existing reference"

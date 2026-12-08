@@ -254,7 +254,7 @@ def _play(args, report, inputs):
     def play_window(player, scenario, policy, source):
         _play_window(player, scenario, policy, gs.backend.name, source)
 
-    if args.task == "fall":
+    if args.task in ("fall", "handoff"):
         scenarios.play_fall(args, report, viewer_options, play_window)
         return
     if args.task == "get-up":

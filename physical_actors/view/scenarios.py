@@ -21,6 +21,7 @@ TASK_OPTIONS = {
     "step-stop": ("start_stage", "pose_only", "steps"),
     "fall": ("reference", "pilot_split", "frame", "direction", "strength", "passive_steps",
              "controller", "leg_gain", "index"),
+    "handoff": ("controller", "leg_gain", "index"),
     "get-up": ("bank", "clip_resets", "controller", "index"),
 }
 SCENARIOS = {
@@ -28,6 +29,7 @@ SCENARIOS = {
     "locomotion": ("forward", "zero-command"),
     "step-stop": ("cue", "zero-cue"),
     "fall": ("walking",),
+    "handoff": ("recorded",),
     "get-up": (*POSTURES, "upright", "clip", "settled"),
 }
 
@@ -69,15 +71,17 @@ def validate_options(args, report):
         raise ValueError("--episode-seconds must be positive and finite")
     if args.index is not None and args.index < 0:
         raise ValueError("--index must be nonnegative")
-    if report is not None and args.task not in ("fall", "get-up"):
+    if report is not None and args.task not in ("fall", "handoff", "get-up"):
         raise ValueError("use scenario options for push, locomotion and step-stop playback")
-    if args.task in ("fall", "get-up") and args.seed is not None:
+    if args.task in ("fall", "handoff", "get-up") and args.seed is not None:
         raise ValueError("select a fall or get-up case with --index")
     if args.task == "fall" and args.split is not None:
         raise ValueError("select a fall panel with --pilot-split")
 
 
 def report_task(report):
+    if "cases" in report and "post_handoff_seconds" in report and "checkpoints" in report:
+        return "handoff"
     if "cases" in report and "post_handoff_seconds" in report:
         return "fall"
     if "trials" in report and "bank" in report:
@@ -181,6 +185,9 @@ def _fall_cases(args, frames, report):
 
 def _fall_leg_gain(controller, scale, report):
     if scale is None and report is not None and controller in ("soft-legs", "lateral-soft-legs"):
+        if controller == "soft-legs" and "soft_leg_gain" in report:
+            scale = report["soft_leg_gain"]
+    if scale is None and report is not None and controller in ("soft-legs", "lateral-soft-legs"):
         gains = report.get("leg_gain_ablation", {})
         if controller == "soft-legs":
             recorded = set(gains.get("gain_scales", {}).values())
@@ -202,6 +209,12 @@ def play_fall(args, report, viewer_options, play_window):
     from physical_actors.envs.fall import screened_poses
     from physical_actors.refs.walking import load_walking_reset_bank
     from physical_actors.tasks.fall import validate_neutral_residual_rad
+    from physical_actors.eval.handoff_actions import prefix
+    from functools import partial
+
+    handoff = getattr(args, "task", "fall") == "handoff"
+    if handoff and report is None:
+        raise ValueError("handoff playback requires a report")
 
     reference = args.reference
     if reference is None and report is None:
@@ -213,7 +226,7 @@ def play_fall(args, report, viewer_options, play_window):
         controller_label = f"{controller} (leg gain {scale})"
     checkpoint = args.checkpoint
     if checkpoint is None and report is not None:
-        checkpoint = Path(report["checkpoint"])
+        checkpoint = Path(report["checkpoints"]["policy"]["path"] if handoff else report["checkpoint"])
     if controller == "policy" and checkpoint is None:
         raise ValueError("policy fall replay requires --checkpoint")
     checkpoint = load_checkpoint(checkpoint) if checkpoint else None
@@ -259,17 +272,23 @@ def play_fall(args, report, viewer_options, play_window):
             if kick.shape != (1, 3) or not kick.isfinite().all() or case["passive_steps"] < 1:
                 raise ValueError("fall report contains an invalid kick or passive interval")
             fall.reset_fall(env, pose, kick, 1)
+            prepare = None
+            if handoff and "target_offsets_rad" in case:
+                prepare = partial(prefix, cases=[case], modes=1, settle_steps=report["settle_steps"],
+                                  ramp_steps=report["ramp_steps"])
             return fall.fall_steps(env, policy, pose, kick, case["passive_steps"], steps,
                                    neutral_residual_rad=residual, leg_gain_scales=per_leg,
-                                   lateral_leg_gain=lateral, controller=modes[controller])
+                                   lateral_leg_gain=lateral, controller=modes[controller], prepare_passive=prepare)
 
         def describe(case_index, step):
             case = cases[case_index]
             phase = "passive" if step <= case["passive_steps"] else controller
+            if handoff:
+                return f"case {case_index}, {case['family']} | {phase}"
             return f"case {case_index}, frame {case['frame']} | {case['kick_direction']} {case['kick_delta_v_mps']:g} m/s | {phase}"
 
         player = TrialPlayer(env, start, describe, index, dt=dt, trial_count=len(cases))
-        play_window(player, "fall/walking", name if controller == "policy" else controller_label,
+        play_window(player, "handoff/recorded" if handoff else "fall/walking", name if controller == "policy" else controller_label,
                     "report" if report else "trial")
 
 

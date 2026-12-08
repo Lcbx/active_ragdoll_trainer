@@ -208,6 +208,9 @@ def _foot_report(corners, fps):
 
 def validate_walking(output, *, backend="cpu", glb=None, animations=None):
     """Write a JSON report and fitted/screened poses for the exact exported rig."""
+    output = Path(output)
+    if any((output / name).exists() for name in ("walking.npz", "walking.json")):
+        raise FileExistsError(f"Walking reference already exists in {output}")
     glb = Path(glb or DEFAULT_RESOURCES / "dummy_rigged.glb")
     animations = Path(animations or DEFAULT_RESOURCES / "dummy_animations.npz")
     bodies = humanoid_v0()
@@ -269,11 +272,14 @@ def validate_walking(output, *, backend="cpu", glb=None, animations=None):
                       reset_height_change_m=float(resets[i, 2] - qpos[i, 2]), reset_collision_pairs=reset_pairs[i])
                  for i in range(len(q))],
     )
-    output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(output / "walking.npz", qpos=qpos, joint_velocity_rad_s=dq, reset_qpos=resets,
-                        reset_eligible=eligible, rig_sha256=rig_hash, joint_names=joint_names)
-    (output / "walking.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if any((output / name).exists() for name in ("walking.npz", "walking.json")):
+        raise FileExistsError(f"Walking reference already exists in {output}")
+    with (output / "walking.npz").open("xb") as archive:
+        np.savez_compressed(archive, qpos=qpos, joint_velocity_rad_s=dq, reset_qpos=resets,
+                            reset_eligible=eligible, rig_sha256=rig_hash, joint_names=joint_names)
+    with (output / "walking.json").open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
     return report
 
 

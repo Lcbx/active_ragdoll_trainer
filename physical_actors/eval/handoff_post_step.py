@@ -15,6 +15,7 @@ from physical_actors.checkpoints import file_sha256, load_checkpoint
 from physical_actors.eval.handoff_witness import (
     ELITES, KNOTS, PREFIX_S, interpolated_corrections, recovered, target_limits,
 )
+from physical_actors.eval.outcomes import usable
 from physical_actors.eval.standing import standing_actor, standing_session, standing_trial
 from physical_actors.tasks.fall import CONTACT_THRESHOLD_N
 from physical_actors.tasks.recovery import EPISODE_SECONDS, step_training_cases
@@ -156,10 +157,6 @@ def verify_live_ppo(env, learner, ppo, rows, trials, starts):
 
 def inputs(path):
     return dict(path=str(path.resolve()), sha256=file_sha256(path))
-
-
-def usable(score):
-    return score["outcome"] == "foot_only_recovery" and not score["crossed_training_failure_limit"]
 
 
 def corrected_replay(env, parent, starts, trials, knots):

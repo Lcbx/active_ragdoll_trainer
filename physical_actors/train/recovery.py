@@ -35,7 +35,7 @@ def _extend_actor_state(actor, source):
 
 def train(output, *, source, development, backend, seed, num_envs, iterations, steps, learning_rate, std_scale,
           recovery_observations=False, limb_observations=False, wide_leg_targets=False, step_bank=None,
-          phase_bank=None):
+          phase_bank=None, disturbed_only=True):
     import torch
     from rsl_rl.runners import OnPolicyRunner
 
@@ -73,7 +73,7 @@ def train(output, *, source, development, backend, seed, num_envs, iterations, s
             raise RuntimeError("GPU requested but Genesis resolved to CPU")
         env = RecoveryEnv(cfg, report, seed, recovery_observations=recovery_observations,
                           limb_observations=limb_observations, wide_leg_targets=wide_leg_targets, step_bank=step_report,
-                          phase_bank=phase_report)
+                          phase_bank=phase_report, disturbed_only=disturbed_only)
         base_contract = env.contract.copy()
         base_contract.pop("wide_leg_targets", None)
         for group, key in ACTOR_OBSERVATION_GROUPS.items():
@@ -137,12 +137,17 @@ def main():
                         help="open the motor witness leg target bounds while preserving central actions")
     parser.add_argument("--step-bank", type=Path, help="sample motor-verified step starts for 25%% of resets")
     parser.add_argument("--phase-bank", type=Path, help="use verified step phases for half of the step resets")
+    curriculum = parser.add_mutually_exclusive_group()
+    curriculum.add_argument("--disturbed-only", dest="disturbed_only", action="store_true", default=True,
+                            help="exclude quiet starts and include airborne falls (default)")
+    curriculum.add_argument("--include-quiet", dest="disturbed_only", action="store_false",
+                            help="use the legacy curriculum including quiet starts")
     args = parser.parse_args()
     train(args.output, source=args.warm_start, development=args.development, backend=args.backend, seed=args.seed,
           num_envs=args.envs, iterations=args.iterations, steps=args.steps,
           learning_rate=args.learning_rate, std_scale=args.std_scale, recovery_observations=args.recovery_observations,
           limb_observations=args.limb_observations, wide_leg_targets=args.wide_leg_targets, step_bank=args.step_bank,
-          phase_bank=args.phase_bank)
+          phase_bank=args.phase_bank, disturbed_only=args.disturbed_only)
 
 
 if __name__ == "__main__":
